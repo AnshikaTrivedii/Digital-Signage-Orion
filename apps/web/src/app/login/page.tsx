@@ -4,7 +4,7 @@ import { useEffect, useId, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Toaster, toast } from "react-hot-toast";
-import { Eye, EyeOff, Lock, Mail } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, Lock, Mail } from "lucide-react";
 import { OrionLogo } from "@/components/shared/OrionLogo";
 import { useAuth } from "@/components/AuthProvider";
 import { ApiError } from "@/lib/api";
@@ -136,10 +136,11 @@ export default function LoginPage() {
                 position="bottom-right"
                 toastOptions={{
                     style: {
-                        background: "hsla(var(--bg-surface-elevated), 0.95)",
-                        color: "hsl(var(--text-primary))",
-                        border: "1px solid hsla(var(--border-subtle), 1)",
+                        background: "rgba(255, 255, 255, 0.96)",
+                        color: "#1a2332",
+                        border: "1px solid rgba(180, 196, 214, 0.7)",
                         backdropFilter: "blur(12px)",
+                        boxShadow: "0 12px 32px rgba(40, 70, 110, 0.12)",
                     },
                 }}
             />
@@ -147,48 +148,60 @@ export default function LoginPage() {
                 Skip to sign in
             </a>
 
-            <section className={styles.hero} aria-label="Orion digital signage" data-testid="login-hero">
+            <section className={styles.hero} aria-label="Spectra digital signage" data-testid="login-hero">
+                <div className={styles.heroBrand}>
+                    <span className={styles.brandMark}>
+                        <OrionLogo height={52} priority />
+                    </span>
+                    <div>
+                        <p className={styles.brandName}>Spectra</p>
+                        <p className={styles.brandTag}>Digital signage</p>
+                    </div>
+                </div>
                 <div className={styles.wallStage}>
                     <SignageHero />
                 </div>
                 <div className={styles.heroCopy}>
-                    <p className={styles.heroKicker}>Network command</p>
+                    <p className={styles.heroKicker}>
+                        <span className={styles.kickerPulse} />
+                        Live network command
+                    </p>
                     <h1 className={styles.heroTitle}>
-                        Control every screen.
-                        <br />
-                        <em>From one platform.</em>
+                        <span className={styles.titleLine}>One desk.</span>
+                        <span className={styles.titleLine}>
+                            <em>Every screen.</em>
+                        </span>
                     </h1>
                     <p className={styles.heroSubtitle}>
-                        Orchestrate content, playlists, and live displays across your entire signage network.
+                        Publish, schedule, and prove playback across your signage fleet — from a single Spectra workspace.
                     </p>
-                    <div className={styles.heroStats}>
-                        <div className={styles.stat}>
-                            <span className={styles.statValue}>Live sync</span>
-                            <span className={styles.statLabel}>Devices</span>
-                        </div>
-                        <div className={styles.stat}>
-                            <span className={styles.statValue}>Scheduled</span>
-                            <span className={styles.statLabel}>Playlists</span>
-                        </div>
-                        <div className={styles.stat}>
-                            <span className={styles.statValue}>Central</span>
-                            <span className={styles.statLabel}>Control</span>
-                        </div>
-                    </div>
                 </div>
             </section>
 
             <section className={styles.panel}>
                 <div className={styles.panelGlow} aria-hidden="true" />
                 <div className={styles.card} id="login-form" data-testid="login-card">
-                    <span className={styles.cardLogo}>
-                        <OrionLogo height={112} priority />
+                    <span className={`${styles.cardLogo} ${styles.reveal}`} style={{ "--d": "0.25s" } as React.CSSProperties}>
+                        <OrionLogo height={84} priority />
                     </span>
-                    <p className={styles.cardKicker}>Secure access</p>
-                    <h2 className={styles.heading}>Welcome back</h2>
-                    <p className={styles.support}>Sign in to manage your digital signage network.</p>
+                    <p className={`${styles.cardKicker} ${styles.reveal}`} style={{ "--d": "0.35s" } as React.CSSProperties}>
+                        <span className={styles.kickerDot} />
+                        Secure access
+                    </p>
+                    <h2 className={`${styles.heading} ${styles.reveal}`} style={{ "--d": "0.42s" } as React.CSSProperties}>
+                        Welcome back
+                    </h2>
+                    <p className={`${styles.support} ${styles.reveal}`} style={{ "--d": "0.5s" } as React.CSSProperties}>
+                        Sign in to manage your digital signage network.
+                    </p>
 
-                    <div className={styles.portals} role="group" aria-label="Choose workspace">
+                    <div
+                        className={`${styles.portals} ${styles.reveal} ${portalChoice === "platform" ? styles.portalsRight : ""}`}
+                        style={{ "--d": "0.58s" } as React.CSSProperties}
+                        role="group"
+                        aria-label="Choose workspace"
+                    >
+                        <span className={styles.portalPill} aria-hidden="true" />
                         {[
                             { id: "dashboard" as const, title: "Dashboard", label: "Client dashboard" },
                             { id: "platform" as const, title: "Platform", label: "Platform portal" },
@@ -209,7 +222,13 @@ export default function LoginPage() {
                         })}
                     </div>
 
-                    <form className={styles.form} onSubmit={handleLogin} noValidate aria-busy={isLoading}>
+                    <form
+                        className={`${styles.form} ${styles.reveal}`}
+                        style={{ "--d": "0.66s" } as React.CSSProperties}
+                        onSubmit={handleLogin}
+                        noValidate
+                        aria-busy={isLoading}
+                    >
                         {formError ? (
                             <div className={styles.banner} id={formErrorId} role="alert">
                                 {formError}
@@ -303,12 +322,15 @@ export default function LoginPage() {
                                     Signing in…
                                 </>
                             ) : (
-                                "Sign In"
+                                <>
+                                    Sign In
+                                    <ArrowRight size={17} className={styles.submitArrow} aria-hidden="true" />
+                                </>
                             )}
                         </button>
                     </form>
 
-                    <p className={styles.footnote}>
+                    <p className={`${styles.footnote} ${styles.reveal}`} style={{ "--d": "0.78s" } as React.CSSProperties}>
                         Have an invite link? <Link href="/accept-invitation">Finish account setup</Link>
                     </p>
                     <p className={styles.footer}>© {new Date().getFullYear()} Orion LED. All rights reserved.</p>

@@ -6,6 +6,7 @@ type Theme = "dark" | "light";
 
 type ThemeContextValue = {
     theme: Theme;
+    setTheme: (theme: Theme) => void;
     toggleTheme: () => void;
 };
 
@@ -14,12 +15,12 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 const STORAGE_KEY = "orion-theme";
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-    const [theme, setTheme] = useState<Theme>("dark");
+    const [theme, setThemeState] = useState<Theme>("dark");
 
     useEffect(() => {
         const storedTheme = window.localStorage.getItem(STORAGE_KEY);
         if (storedTheme === "light") {
-            setTheme("light");
+            setThemeState("light");
             return;
         }
         document.documentElement.dataset.theme = theme;
@@ -32,9 +33,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     const value = useMemo(
         () => ({
             theme,
+            setTheme: (nextTheme: Theme) => {
+                setThemeState(nextTheme);
+                document.documentElement.dataset.theme = nextTheme;
+                window.localStorage.setItem(STORAGE_KEY, nextTheme);
+            },
             toggleTheme: () => {
                 const nextTheme: Theme = theme === "dark" ? "light" : "dark";
-                setTheme(nextTheme);
+                setThemeState(nextTheme);
                 document.documentElement.dataset.theme = nextTheme;
                 window.localStorage.setItem(STORAGE_KEY, nextTheme);
             },
