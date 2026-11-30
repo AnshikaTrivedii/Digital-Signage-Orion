@@ -387,7 +387,7 @@ export class OrionEnvironmentStack extends Stack {
       `https://${webApp.attrDefaultDomain}`,
       `https://${dashboardBranch}.${webApp.attrDefaultDomain}`,
     ];
-    if (rootDomain) dashboardOrigins.push(`https://app.${rootDomain}`);
+    if (rootDomain) dashboardOrigins.push(`https://${rootDomain}`, `https://www.${rootDomain}`);
     mediaBucket.addCorsRule({
       allowedOrigins: dashboardOrigins,
       allowedMethods: [s3.HttpMethods.PUT],
@@ -577,7 +577,7 @@ export class OrionEnvironmentStack extends Stack {
 
     const amplifySsrAppUrl = `https://${dashboardBranch}.${webApp.attrDefaultDomain}`;
     new cdk.CfnOutput(this, 'ApiUrl', { value: apiPublicUrl });
-    new cdk.CfnOutput(this, 'AppUrl', { value: rootDomain ? `https://app.${rootDomain}` : amplifySsrAppUrl });
+    new cdk.CfnOutput(this, 'AppUrl', { value: rootDomain ? `https://${rootDomain}` : amplifySsrAppUrl });
     new cdk.CfnOutput(this, 'MediaUrl', { value: mediaPublicUrl });
     new cdk.CfnOutput(this, 'ApiDnsTarget', { value: alb.loadBalancerDnsName });
     new cdk.CfnOutput(this, 'MediaDnsTarget', { value: mediaDistribution.distributionDomainName });
@@ -588,7 +588,7 @@ export class OrionEnvironmentStack extends Stack {
     new cdk.CfnOutput(this, 'AmplifyBranch', { value: dashboardBranch });
     new cdk.CfnOutput(this, 'DnsInstructions', {
       value: rootDomain
-        ? `Create DNS: app CNAME to Amplify; api ALIAS/CNAME to ALB; media CNAME to CloudFront.`
+        ? `Create DNS: root A ALIAS to Amplify; api ALIAS/CNAME to ALB if configured; media CNAME to CloudFront if configured.`
         : `No custom domain yet. Use ApiUrl, AppUrl, and MediaUrl outputs. Add ROOT_DOMAIN and ACM certs later, then redeploy.`,
     });
     new cdk.CfnOutput(this, 'ApiRepositoryUri', { value: apiRepository.repositoryUri });
