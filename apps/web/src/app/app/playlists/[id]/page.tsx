@@ -2,12 +2,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { motion, Reorder, useDragControls } from "framer-motion";
-import { ArrowLeft, Clock, Plus, Trash2, GripVertical, Image as ImageIcon, Folder as FolderIcon, ChevronRight, ChevronLeft, Home, Pencil } from "lucide-react";
+import { ArrowLeft, Clock, Plus, Trash2, GripVertical, Image as ImageIcon, Folder as FolderIcon, ChevronRight, ChevronLeft, Home, Pencil, Play } from "lucide-react";
 import { toast } from "react-hot-toast";
 import { apiRequest, apiDelete, ApiError } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
 import { useClientFeature } from "@/lib/permissions/use-client-feature";
 import { AssetPreview, AssetTypeIcon } from "@/components/assets/AssetPreview";
+import builderStyles from "../playlist-builder.module.css";
 
 interface Asset {
     id: string;
@@ -92,15 +93,7 @@ function PlaylistAssetRow({
             dragListener={false}
             dragControls={dragControls}
             onDragEnd={onDragEnd}
-            className="glass-card"
-            style={{
-                padding: 12,
-                display: "flex",
-                alignItems: "center",
-                gap: 16,
-                borderLeft: "4px solid hsl(var(--accent-primary))",
-                listStyle: "none",
-            }}
+            className={builderStyles.sequenceRow}
         >
             <button
                 type="button"
@@ -121,27 +114,25 @@ function PlaylistAssetRow({
                 <GripVertical size={18} />
             </button>
 
-            <div style={{ fontSize: "1.1rem", fontWeight: 800, color: "hsla(var(--text-primary), 0.3)", width: 24 }}>
-                {index + 1}
-            </div>
+            <div className={builderStyles.indexBadge}>{String(index + 1).padStart(2, "0")}</div>
 
-            <div style={{ width: 80, height: 50, borderRadius: 8, background: "hsla(var(--bg-base), 0.8)", overflow: "hidden", display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div className={builderStyles.thumb}>
                 <AssetPreview asset={asset} size="thumb" iconSize={22} />
             </div>
 
-            <div style={{ flex: 1, minWidth: 0 }}>
-                <h4 style={{ fontSize: "0.95rem", fontWeight: 700, marginBottom: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{asset.name}</h4>
-                <p style={{ fontSize: "0.75rem", color: "hsl(var(--text-muted))" }}>Type: {asset.type}</p>
+            <div className={builderStyles.assetMeta}>
+                <h4 className={builderStyles.assetName}>{asset.name}</h4>
+                <p className={builderStyles.assetType}>{asset.type}</p>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 180, flexWrap: "wrap" }}>
+            <div className={builderStyles.durationWrap}>
                 <Clock size={14} style={{ color: "hsl(var(--accent-primary))", flexShrink: 0 }} />
                 <input
                     type="text"
                     inputMode="numeric"
                     pattern="[0-9]*"
                     value={asset.durationSeconds == null ? "" : String(asset.durationSeconds)}
-                    placeholder="Use device default"
+                    placeholder="Device default"
                     disabled={!canEdit || savingDurationId === itemId}
                     onChange={(event) => onDurationChange(itemId, event.target.value)}
                     onBlur={() => onDurationSave(itemId)}
@@ -154,19 +145,7 @@ function PlaylistAssetRow({
                     }}
                     aria-label={`Duration for ${asset.name}`}
                     title="Leave blank to use the device default playback duration"
-                    style={{
-                        width: 148,
-                        padding: "8px 10px",
-                        borderRadius: 10,
-                        border: durationDirty
-                            ? "1px solid hsl(var(--accent-primary))"
-                            : "1px solid hsla(var(--border-subtle), 0.8)",
-                        background: "hsla(var(--bg-base), 0.8)",
-                        color: "hsl(var(--text-primary))",
-                        fontSize: "0.85rem",
-                        fontWeight: 600,
-                        outline: "none",
-                    }}
+                    className={`${builderStyles.durationInput} ${durationDirty ? builderStyles.durationInputDirty : builderStyles.durationInputClean}`}
                 />
                 <span style={{ fontSize: "0.8rem", color: "hsl(var(--text-muted))" }}>sec</span>
                 {durationDirty && canEdit && (
@@ -620,88 +599,96 @@ export default function PlaylistBuilderPage() {
         <AssetTypeIcon type={type} documentFormat={documentFormat} previewKind={previewKind} size={24} />
     );
 
+    const segmentCount = Math.min(Math.max(playlistAssets.length, 1), 14);
+
     return (
-        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} style={{ display: "flex", flexDirection: "column", height: "100%", gap: 24, paddingBottom: 40 }}>
-            <div className="flex-between" style={{ paddingBottom: 16, borderBottom: "1px solid hsla(var(--border-subtle), 0.5)" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-                    <button className="btn-icon-soft" onClick={() => router.push("/app/playlists")}><ArrowLeft size={20} /></button>
-                    <div>
-                        {isRenaming ? (
-                            <input
-                                value={renameValue}
-                                autoFocus
-                                disabled={isSavingName}
-                                onChange={(e) => setRenameValue(e.target.value)}
-                                onKeyDown={(e) => {
-                                    if (e.key === "Enter") {
-                                        e.preventDefault();
-                                        void savePlaylistName();
-                                    }
-                                    if (e.key === "Escape") {
-                                        setIsRenaming(false);
-                                        setRenameValue(playlistName);
-                                    }
-                                }}
-                                onBlur={() => void savePlaylistName()}
-                                style={{
-                                    fontSize: "1.5rem",
-                                    fontWeight: 700,
-                                    padding: "2px 8px",
-                                    borderRadius: 6,
-                                    border: "1px solid hsla(var(--border-subtle), 1)",
-                                    background: "hsla(var(--bg-base), 0.8)",
-                                    color: "hsl(var(--text-primary))",
-                                }}
-                            />
-                        ) : (
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                                <h1 style={{ fontSize: "1.5rem", fontWeight: 700 }}>{playlistName || "Playlist builder"}</h1>
-                                {canEdit ? (
-                                    <button
-                                        className="btn-icon-soft"
-                                        title="Rename playlist"
-                                        onClick={() => {
+        <motion.div className={builderStyles.page} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+            <motion.div className={builderStyles.topBar} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
+                <div className={builderStyles.topRow}>
+                    <div className={builderStyles.backTitle}>
+                        <button className="btn-icon-soft" onClick={() => router.push("/app/playlists")} aria-label="Back to playlists"><ArrowLeft size={20} /></button>
+                        <div>
+                            <p className={builderStyles.kicker}>Sequence builder</p>
+                            {isRenaming ? (
+                                <input
+                                    value={renameValue}
+                                    autoFocus
+                                    disabled={isSavingName}
+                                    onChange={(e) => setRenameValue(e.target.value)}
+                                    onKeyDown={(e) => {
+                                        if (e.key === "Enter") {
+                                            e.preventDefault();
+                                            void savePlaylistName();
+                                        }
+                                        if (e.key === "Escape") {
+                                            setIsRenaming(false);
                                             setRenameValue(playlistName);
-                                            setIsRenaming(true);
-                                        }}
-                                    >
-                                        <Pencil size={16} />
-                                    </button>
-                                ) : null}
-                            </div>
-                        )}
-                        <p style={{ color: "hsl(var(--text-secondary))", fontSize: "0.85rem" }}>Assemble the asset sequence for this playlist.</p>
+                                        }
+                                    }}
+                                    onBlur={() => void savePlaylistName()}
+                                    className={builderStyles.title}
+                                    style={{
+                                        padding: "2px 8px",
+                                        borderRadius: 6,
+                                        border: "1px solid hsla(var(--border-subtle), 1)",
+                                        background: "hsla(var(--bg-base), 0.8)",
+                                        color: "hsl(var(--text-primary))",
+                                        width: "100%",
+                                        maxWidth: 420,
+                                    }}
+                                />
+                            ) : (
+                                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                    <h1 className={builderStyles.title}>{playlistName || "Playlist builder"}</h1>
+                                    {canEdit ? (
+                                        <button
+                                            className="btn-icon-soft"
+                                            title="Rename playlist"
+                                            onClick={() => {
+                                                setRenameValue(playlistName);
+                                                setIsRenaming(true);
+                                            }}
+                                        >
+                                            <Pencil size={16} />
+                                        </button>
+                                    ) : null}
+                                </div>
+                            )}
+                            <p className={builderStyles.subtitle}>Drag to order clips, set durations, and publish a rotation.</p>
+                        </div>
+                    </div>
+                    <div className={builderStyles.metaStrip}>
+                        <span className={builderStyles.metaChip}>
+                            <ImageIcon size={15} style={{ color: "hsl(var(--accent-primary))" }} />
+                            {playlistAssets.length} asset{playlistAssets.length === 1 ? "" : "s"}
+                        </span>
+                        <span className={builderStyles.metaChip}>
+                            <Clock size={15} style={{ color: "hsl(var(--accent-primary))" }} />
+                            {playlistAssets.some((a) => a.durationSeconds == null)
+                                ? "Mixed durations"
+                                : `${playlistAssets.reduce((sum, a) => sum + (a.durationSeconds ?? 0), 0)}s total`}
+                        </span>
                     </div>
                 </div>
-                <div className="glass-card" style={{ display: "flex", alignItems: "center", gap: 12, padding: "8px 16px", borderRadius: 12 }}>
-                    <Clock size={16} style={{ color: "hsl(var(--accent-primary))" }} />
-                    <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>
-                        Total Duration:{" "}
-                        {playlistAssets.some((a) => a.durationSeconds == null)
-                            ? "Uses device defaults"
-                            : `${playlistAssets.reduce((sum, a) => sum + (a.durationSeconds ?? 0), 0)}s`}
-                    </span>
-                </div>
-            </div>
+                {playlistAssets.length > 0 ? (
+                    <div className={builderStyles.segmentBar} aria-hidden="true">
+                        {Array.from({ length: segmentCount }).map((_, index) => (
+                            <span
+                                key={index}
+                                className={`${builderStyles.segment} ${index < playlistAssets.length ? builderStyles.segmentOn : ""}`}
+                            />
+                        ))}
+                    </div>
+                ) : null}
+            </motion.div>
 
-            <div style={{ display: "grid", gridTemplateColumns: isNarrow ? "1fr" : "minmax(280px, 320px) 1fr", gap: 24, flex: 1, alignItems: "start" }}>
-                <div
-                    ref={libScrollRef}
-                    className="glass-panel"
-                    style={{
-                        padding: 20,
-                        height: isNarrow ? "auto" : "calc(100vh - 180px)",
-                        maxHeight: isNarrow ? 460 : undefined,
-                        overflowY: "auto",
-                        position: isNarrow ? "static" : "sticky",
-                        top: 120,
-                    }}
-                >
-                    <h3 style={{ fontSize: "1.1rem", fontWeight: 700, marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
-                        <ImageIcon size={18} /> Asset Library
+            <div className={`${builderStyles.layout} ${isNarrow ? "" : builderStyles.layoutWide}`}>
+                <div ref={libScrollRef} className={`glass-panel ${builderStyles.library}`}>
+                    <h3 className={builderStyles.libraryTitle}>
+                        <ImageIcon size={17} /> Media pool
                     </h3>
-                    <p style={{ fontSize: "0.75rem", color: "hsl(var(--text-muted))", marginBottom: 12 }}>
-                        Browse folders and click an asset to add it. The same asset can be added multiple times.
+                    <p className={builderStyles.libraryHint}>
+                        Browse folders and tap any asset to drop it into the timeline. Duplicates are allowed.
                     </p>
 
                     {/* Back + Breadcrumbs */}
@@ -766,9 +753,9 @@ export default function PlaylistBuilderPage() {
                             {assets.map((asset) => (
                                 <motion.div
                                     key={asset.id}
-                                    whileHover={{ scale: 1.02 }}
-                                    className="glass-card"
-                                    style={{ padding: 8, display: "flex", alignItems: "center", gap: 12, cursor: canEdit ? "pointer" : "default" }}
+                                    whileHover={{ scale: 1.01 }}
+                                    className={`glass-card ${builderStyles.libraryItem}`}
+                                    style={{ cursor: canEdit ? "pointer" : "default" }}
                                     onClick={() => handleAddAsset(asset)}
                                 >
                                     <div style={{ width: 48, height: 48, borderRadius: 8, background: "hsla(var(--bg-base), 0.8)", overflow: "hidden" }}>
@@ -796,43 +783,34 @@ export default function PlaylistBuilderPage() {
                     )}
                 </div>
 
-                <div style={{ padding: 20, background: "hsla(var(--bg-base), 0.3)", borderRadius: 16, border: "1px dashed hsla(var(--border-subtle), 0.8)", minHeight: "calc(100vh - 180px)" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24, gap: 12, flexWrap: "wrap" }}>
-                        <h2 style={{ fontSize: "1.2rem", fontWeight: 700 }}>Timeline Sequence</h2>
-                        {playlistAssets.length > 0 && (
-                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-muted))" }}>
-                                {isSavingOrder ? "Saving order..." : canEdit ? "Drag the handle to reorder assets" : "Read-only timeline"}
+                <div className={builderStyles.timeline}>
+                    <div className={builderStyles.timelineHeader}>
+                        <h2 className={builderStyles.timelineTitle}>
+                            <Play size={16} style={{ color: "hsl(var(--accent-primary))" }} />
+                            Broadcast timeline
+                        </h2>
+                        {playlistAssets.length > 0 ? (
+                            <p className={builderStyles.timelineHint}>
+                                {isSavingOrder ? "Saving order…" : canEdit ? "Drag rows to reorder the rotation" : "Read-only preview"}
                             </p>
-                        )}
+                        ) : null}
                     </div>
 
                     {playlistAssets.length === 0 ? (
-                        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: 300, color: "hsl(var(--text-muted))" }}>
-                            <div style={{ width: 64, height: 64, borderRadius: 32, background: "hsla(var(--bg-base), 0.5)", display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 16 }}>
-                                <Clock size={32} />
+                        <div className={builderStyles.empty}>
+                            <div className={builderStyles.emptyIcon}>
+                                <Clock size={30} />
                             </div>
-                            <p style={{ fontSize: "1.1rem", fontWeight: 600, marginBottom: 8 }}>Timeline is empty</p>
-                            <p style={{ fontSize: "0.85rem" }}>Add assets from the library to build your rotation.</p>
+                            <p style={{ fontSize: "1rem", fontWeight: 600, marginBottom: 6 }}>Timeline is empty</p>
+                            <p style={{ fontSize: "0.85rem", maxWidth: 320 }}>Add media from the pool to start building your playlist rotation.</p>
                         </div>
                     ) : (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                            <div
-                                style={{
-                                    display: "grid",
-                                    gridTemplateColumns: "40px 28px 80px 1fr 120px 40px",
-                                    gap: 16,
-                                    padding: "0 12px 8px",
-                                    fontSize: "0.7rem",
-                                    fontWeight: 700,
-                                    textTransform: "uppercase",
-                                    letterSpacing: "0.06em",
-                                    color: "hsl(var(--text-muted))",
-                                }}
-                            >
+                        <div>
+                            <div className={builderStyles.colHead}>
                                 <span />
                                 <span>#</span>
                                 <span>Preview</span>
-                                <span>Asset Name</span>
+                                <span>Asset</span>
                                 <span>Duration</span>
                                 <span />
                             </div>
@@ -840,7 +818,7 @@ export default function PlaylistBuilderPage() {
                                 axis="y"
                                 values={playlistAssets}
                                 onReorder={handleReorder}
-                                style={{ display: "flex", flexDirection: "column", gap: 12, margin: 0, padding: 0 }}
+                                className={builderStyles.reorderList}
                             >
                                 {playlistAssets.map((pa, index) => (
                                     <PlaylistAssetRow

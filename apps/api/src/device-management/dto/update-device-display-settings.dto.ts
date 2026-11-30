@@ -7,7 +7,7 @@ export class UpdateDeviceDisplaySettingsDto {
   @IsIn(['LANDSCAPE', 'PORTRAIT'])
   orientation?: 'LANDSCAPE' | 'PORTRAIT';
 
-  @IsOptional()
+   @IsOptional()
   @IsBoolean()
   stretchToFit?: boolean;
 
