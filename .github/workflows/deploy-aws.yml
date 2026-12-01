@@ -28,9 +28,6 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Recover leftover resources from failed deploys
-        run: bash infra/aws/scripts/recover-failed-stack.sh
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -42,13 +39,13 @@ jobs:
 
       - name: Install CDK
         working-directory: infra/aws/cdk
-        run: npm install
+        run: npm ci
 
       - name: Deploy production infrastructure
         working-directory: infra/aws/cdk
         env:
-          ROOT_DOMAIN: ${{ vars.ROOT_DOMAIN }}
-          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
+          ROOT_DOMAIN: ${{ vars.ROOT_DOMAIN || 'orion-spectra.com' }}
+          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN || 'arn:aws:acm:ap-south-1:127053230177:certificate/6836ac1e-0746-435c-aa80-81dbd342f030' }}
           MEDIA_CERTIFICATE_ARN: ${{ vars.MEDIA_CERTIFICATE_ARN }}
           CLOUDFRONT_PUBLIC_KEY: ${{ secrets.CLOUDFRONT_PUBLIC_KEY }}
           AMPLIFY_GITHUB_TOKEN: ${{ secrets.AMPLIFY_GITHUB_TOKEN }}
@@ -56,6 +53,11 @@ jobs:
         run: |
           if [[ -z "${AMPLIFY_GITHUB_TOKEN:-}" ]]; then
             echo "::error::Set GitHub environment secret AMPLIFY_GITHUB_TOKEN (see infra/aws/README.md)"
+            exit 1
+          fi
+          CERT_STATUS=$(aws acm describe-certificate --certificate-arn "$API_CERTIFICATE_ARN" --query Certificate.Status --output text)
+          if [[ "$CERT_STATUS" != ISSUED ]]; then
+            echo "::error::API certificate must be ISSUED before deploying (current: $CERT_STATUS)"
             exit 1
           fi
           CONTEXT_ARGS=()
@@ -68,7 +70,7 @@ jobs:
           if [[ -n "${MEDIA_CERTIFICATE_ARN:-}" ]]; then
             CONTEXT_ARGS+=(-c "mediaCertificateArn=$MEDIA_CERTIFICATE_ARN")
           fi
-          npx cdk deploy Orion --require-approval never --import-existing-resources \
+          npx cdk deploy Orion --require-approval never \
             "${CONTEXT_ARGS[@]}" \
             --parameters CloudFrontPublicKey="$CLOUDFRONT_PUBLIC_KEY" \
             --parameters AmplifyGithubToken="$AMPLIFY_GITHUB_TOKEN" \
@@ -92,9 +94,7 @@ jobs:
           echo "api_url=$(output ApiUrl)" >> "$GITHUB_OUTPUT"
           echo "api_repo=$(output ApiRepositoryUri)" >> "$GITHUB_OUTPUT"
           echo "worker_repo=$(output WorkerRepositoryUri)" >> "$GITHUB_OUTPUT"
-          echo "migration_project=$(output MigrationProjectName)" >> "$GITHUB_OUTPUT"
-          echo "api_asg=$(output ApiAutoScalingGroupName)" >> "$GITHUB_OUTPUT"
-          echo "worker_asg=$(output WorkerAutoScalingGroupName)" >> "$GITHUB_OUTPUT"
+          echo "app_asg=$(output AppAutoScalingGroupName)" >> "$GITHUB_OUTPUT"
           echo "api_parameter=$(output ApiImageParameterName)" >> "$GITHUB_OUTPUT"
           echo "worker_parameter=$(output WorkerImageParameterName)" >> "$GITHUB_OUTPUT"
 
@@ -111,28 +111,45 @@ jobs:
 
       - name: Run database migrations before rollout
         env:
-          PROJECT: ${{ steps.stack.outputs.migration_project }}
+          APP_ASG: ${{ steps.stack.outputs.app_asg }}
           IMAGE_URI: ${{ steps.stack.outputs.api_repo }}:${{ github.sha }}
         run: |
-          BUILD_ID=$(aws codebuild start-build --project-name "$PROJECT" \
-            --environment-variables-override name=IMAGE_URI,value="$IMAGE_URI",type=PLAINTEXT \
-            --query 'build.id' --output text)
-          echo "Started CodeBuild $BUILD_ID"
+          INSTANCE_ID=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$APP_ASG" \
+            --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId | [0]' --output text)
+          if [[ -z "$INSTANCE_ID" || "$INSTANCE_ID" == None ]]; then
+            echo "::error::No in-service app instance in $APP_ASG"
+            exit 1
+          fi
           for _ in $(seq 1 60); do
-            STATUS=$(aws codebuild batch-get-builds --ids "$BUILD_ID" --query 'builds[0].buildStatus' --output text)
-            echo "Migration build status: $STATUS"
+            PING=$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query 'InstanceInformationList[0].PingStatus' --output text)
+            [[ "$PING" == Online ]] && break
+            sleep 10
+          done
+          if [[ "$PING" != Online ]]; then
+            echo "::error::App instance $INSTANCE_ID did not register with SSM"
+            exit 1
+          fi
+          PARAMS=$(jq -nc --arg command "for i in \$(seq 1 60); do [ -x /opt/orion-migrate.sh ] && break; sleep 5; done; /opt/orion-migrate.sh '$IMAGE_URI'" '{commands:[$command]}')
+          COMMAND_ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript --parameters "$PARAMS" \
+            --query 'Command.CommandId' --output text)
+          echo "Started migration $COMMAND_ID on $INSTANCE_ID"
+          for _ in $(seq 1 120); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null || true)
+            echo "Migration status: $STATUS"
             case "$STATUS" in
-              SUCCEEDED) exit 0 ;;
-              FAILED|FAULT|STOPPED|TIMED_OUT)
-                aws codebuild batch-get-builds --ids "$BUILD_ID" \
-                  --query 'builds[0].phases[?phaseStatus==`FAILED`].[phaseType,contexts[0].message]' \
-                  --output text
+              Success) exit 0 ;;
+              Failed|Cancelled|TimedOut)
+                aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+                  --query '{Status:Status,Stdout:StandardOutputContent,Stderr:StandardErrorContent}' --output json
                 exit 1
                 ;;
             esac
-            sleep 20
+            sleep 10
           done
-          echo "Timed out waiting for CodeBuild $BUILD_ID"
+          echo "Timed out waiting for migration $COMMAND_ID"
           exit 1
 
       - name: Promote immutable images and refresh instances
@@ -141,12 +158,26 @@ jobs:
           WORKER_URI: ${{ steps.stack.outputs.worker_repo }}:${{ github.sha }}
           API_PARAMETER: ${{ steps.stack.outputs.api_parameter }}
           WORKER_PARAMETER: ${{ steps.stack.outputs.worker_parameter }}
-          API_ASG: ${{ steps.stack.outputs.api_asg }}
-          WORKER_ASG: ${{ steps.stack.outputs.worker_asg }}
+          APP_ASG: ${{ steps.stack.outputs.app_asg }}
         run: |
           aws ssm put-parameter --name "$API_PARAMETER" --type String --overwrite --value "$API_URI"
           aws ssm put-parameter --name "$WORKER_PARAMETER" --type String --overwrite --value "$WORKER_URI"
-          aws autoscaling start-instance-refresh --auto-scaling-group-name "$API_ASG" \
-            --preferences MinHealthyPercentage=100,InstanceWarmup=300
-          aws autoscaling start-instance-refresh --auto-scaling-group-name "$WORKER_ASG" \
-            --preferences MinHealthyPercentage=50,InstanceWarmup=180
+          REFRESH_ID=$(aws autoscaling start-instance-refresh --auto-scaling-group-name "$APP_ASG" \
+            --preferences MinHealthyPercentage=100,MaxHealthyPercentage=200,InstanceWarmup=300 \
+            --query InstanceRefreshId --output text)
+          for _ in $(seq 1 120); do
+            STATUS=$(aws autoscaling describe-instance-refreshes --auto-scaling-group-name "$APP_ASG" \
+              --instance-refresh-ids "$REFRESH_ID" --query 'InstanceRefreshes[0].Status' --output text)
+            echo "Instance refresh $REFRESH_ID: $STATUS"
+            case "$STATUS" in
+              Successful) exit 0 ;;
+              Failed|Cancelled)
+                aws autoscaling describe-instance-refreshes --auto-scaling-group-name "$APP_ASG" \
+                  --instance-refresh-ids "$REFRESH_ID" --query 'InstanceRefreshes[0].[StatusReason,PercentageComplete]' --output text
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          echo "Timed out waiting for instance refresh $REFRESH_ID"
+          exit 1

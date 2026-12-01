@@ -23,6 +23,7 @@ COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/apps/api/dist ./apps/api/dist
 COPY --from=build /app/scripts/start-api.sh ./scripts/start-api.sh
 COPY --from=build /app/scripts/migrate-db.sh ./scripts/migrate-db.sh
+COPY --from=build /app/scripts/load-test-players.cjs ./scripts/load-test-players.cjs
 RUN chmod +x ./scripts/start-api.sh ./scripts/migrate-db.sh
 EXPOSE 3001
 CMD ["bash", "scripts/start-api.sh"]

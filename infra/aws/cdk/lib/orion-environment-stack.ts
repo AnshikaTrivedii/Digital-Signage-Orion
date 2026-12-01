@@ -6,7 +6,6 @@ import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
-import * as codebuild from 'aws-cdk-lib/aws-codebuild';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
@@ -32,7 +31,10 @@ export class OrionEnvironmentStack extends Stack {
     const rootDomain = String(this.node.tryGetContext('rootDomain') ?? '').trim();
     const apiCertificateArn = String(this.node.tryGetContext('apiCertificateArn') ?? '').trim();
     const mediaCertificateArn = String(this.node.tryGetContext('mediaCertificateArn') ?? '').trim();
-    const hasCustomApiDomain = Boolean(rootDomain && apiCertificateArn);
+    const backendPhase = String(this.node.tryGetContext('backendPhase') ?? 'active');
+    if (!['teardown', 'active'].includes(backendPhase)) throw new Error('backendPhase must be teardown or active');
+    if (!rootDomain) throw new Error('rootDomain is required for the HTTPS API');
+    if (backendPhase === 'active' && !apiCertificateArn) throw new Error('apiCertificateArn is required for the HTTPS API');
     const hasCustomMediaDomain = Boolean(rootDomain && mediaCertificateArn);
 
     const cloudFrontPublicKey = new cdk.CfnParameter(this, 'CloudFrontPublicKey', {
@@ -65,9 +67,10 @@ export class OrionEnvironmentStack extends Stack {
     const vpc = new ec2.Vpc(this, 'Vpc', {
       vpcName: `${prefix}-vpc`,
       maxAzs: 2,
-      natGateways: 1,
+      natGateways: 0,
       subnetConfiguration: [
         { name: 'public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
+        // Keep the old empty application CIDRs so database subnets are never replaced.
         { name: 'application', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 24 },
         { name: 'database', subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 24 },
       ],
@@ -159,11 +162,7 @@ export class OrionEnvironmentStack extends Stack {
       secretStringValue: cdk.SecretValue.unsafePlainText('pending-upload-pem-private-key'),
     });
 
-    const apiSecurityGroup = new ec2.SecurityGroup(this, 'ApiSecurityGroup', { vpc, allowAllOutbound: true });
-    const workerSecurityGroup = new ec2.SecurityGroup(this, 'WorkerSecurityGroup', { vpc, allowAllOutbound: true });
     const databaseSecurityGroup = new ec2.SecurityGroup(this, 'DatabaseSecurityGroup', { vpc, allowAllOutbound: false });
-    databaseSecurityGroup.addIngressRule(apiSecurityGroup, ec2.Port.tcp(5432), 'API PostgreSQL');
-    databaseSecurityGroup.addIngressRule(workerSecurityGroup, ec2.Port.tcp(5432), 'worker PostgreSQL');
 
     const database = new rds.DatabaseInstance(this, 'Database', {
       engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_16 }),
@@ -210,120 +209,7 @@ export class OrionEnvironmentStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
     });
 
-    const apiRole = this.createInstanceRole({
-      id: 'ApiRole',
-      repository: apiRepository,
-      logGroup: applicationLogGroup,
-      imageParameter: apiImageParameter,
-      jwtSecret,
-      cloudFrontSecret: cloudFrontPrivateKeySecret,
-      databaseSecret: database.secret!,
-      mediaBucket,
-      sendQueue: popLogQueue,
-    });
-    const workerRole = this.createInstanceRole({
-      id: 'WorkerRole',
-      repository: workerRepository,
-      logGroup: applicationLogGroup,
-      imageParameter: workerImageParameter,
-      databaseSecret: database.secret!,
-      consumeQueue: popLogQueue,
-      consumeQueueDlq: deadLetterQueue,
-    });
-
-    const albSecurityGroup = new ec2.SecurityGroup(this, 'AlbSecurityGroup', { vpc, allowAllOutbound: true });
-    albSecurityGroup.addIngressRule(
-      ec2.Peer.anyIpv4(),
-      hasCustomApiDomain ? ec2.Port.tcp(443) : ec2.Port.tcp(80),
-      hasCustomApiDomain ? 'Public HTTPS' : 'Public HTTP until a custom domain/certificate is attached',
-    );
-    const alb = new elbv2.ApplicationLoadBalancer(this, 'ApiLoadBalancer', {
-      loadBalancerName: `${prefix}-api`,
-      vpc,
-      internetFacing: true,
-      securityGroup: albSecurityGroup,
-      idleTimeout: Duration.seconds(60),
-    });
-    apiSecurityGroup.addIngressRule(albSecurityGroup, ec2.Port.tcp(3001), 'ALB API traffic');
-    const listener = hasCustomApiDomain
-      ? alb.addListener('HttpsListener', {
-          port: 443,
-          protocol: elbv2.ApplicationProtocol.HTTPS,
-          certificates: [elbv2.ListenerCertificate.fromArn(apiCertificateArn)],
-          sslPolicy: elbv2.SslPolicy.RECOMMENDED_TLS,
-        })
-      : alb.addListener('HttpListener', {
-          port: 80,
-          protocol: elbv2.ApplicationProtocol.HTTP,
-        });
-
-    const apiCorsPolicy = new cloudfront.ResponseHeadersPolicy(this, 'ApiCorsPolicy', {
-      comment: `${prefix} API CORS for Amplify dashboard`,
-      corsBehavior: {
-        accessControlAllowCredentials: false,
-        accessControlAllowHeaders: ['Authorization', 'Content-Type', 'x-organization-id'],
-        accessControlAllowMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'POST', 'PATCH', 'DELETE'],
-        accessControlAllowOrigins: ['*'],
-        originOverride: true,
-        accessControlMaxAge: Duration.hours(1),
-      },
-    });
-    // Preflight must be 2xx. If OPTIONS is forwarded to a 502 origin, the
-    // browser reports CORS even when the response-headers policy added ACAO.
-    const apiPreflightFunction = new cloudfront.Function(this, 'ApiPreflightFunction', {
-      comment: `${prefix} answer API CORS preflight at the edge`,
-      code: cloudfront.FunctionCode.fromInline(
-        [
-          'function handler(event) {',
-          '  var request = event.request;',
-          "  if (request.method === 'OPTIONS') {",
-          '    return {',
-          '      statusCode: 204,',
-          "      statusDescription: 'No Content',",
-          '      headers: {',
-          "        'access-control-allow-origin': { value: '*' },",
-          "        'access-control-allow-methods': { value: 'GET,HEAD,OPTIONS,PUT,POST,PATCH,DELETE' },",
-          "        'access-control-allow-headers': { value: 'Authorization,Content-Type,x-organization-id' },",
-          "        'access-control-max-age': { value: '86400' }",
-          '      }',
-          '    };',
-          '  }',
-          '  return request;',
-          '}',
-        ].join('\n'),
-      ),
-    });
-    const apiCdn = hasCustomApiDomain
-      ? undefined
-      : new cloudfront.Distribution(this, 'ApiDistribution', {
-          comment: `${prefix} API HTTPS without a custom domain`,
-          priceClass: cloudfront.PriceClass.PRICE_CLASS_200,
-          errorResponses: [
-            { httpStatus: 502, ttl: Duration.seconds(1) },
-            { httpStatus: 503, ttl: Duration.seconds(1) },
-            { httpStatus: 504, ttl: Duration.seconds(1) },
-          ],
-          defaultBehavior: {
-            origin: new origins.LoadBalancerV2Origin(alb, {
-              protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
-              httpPort: 80,
-            }),
-            viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-            cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-            originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-            responseHeadersPolicy: apiCorsPolicy,
-            allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-            functionAssociations: [
-              {
-                function: apiPreflightFunction,
-                eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
-              },
-            ],
-          },
-        });
-    const apiPublicUrl = hasCustomApiDomain
-      ? `https://api.${rootDomain}`
-      : `https://${apiCdn!.distributionDomainName}`;
+    const apiPublicUrl = `https://api.${rootDomain}`;
     const mediaPublicUrl = hasCustomMediaDomain
       ? `https://media.${rootDomain}`
       : `https://${mediaDistribution.distributionDomainName}`;
@@ -406,191 +292,166 @@ export class OrionEnvironmentStack extends Stack {
       maxAge: 600,
     });
 
-    const apiAsg = this.createServiceAsg({
-      id: 'ApiAsg',
-      name: `${prefix}-api`,
-      vpc,
-      role: apiRole,
-      securityGroup: apiSecurityGroup,
-      imageParameter: apiImageParameter,
-      serviceName: 'api',
-      envName,
-      logGroupName: applicationLogGroup.logGroupName,
-      min: 1,
-      max: 2,
-      containerPort: 3001,
-      elbHealthCheck: true,
-      environment: {
-        PORT: '3001',
-        POP_LOG_QUEUE_URL: popLogQueue.queueUrl,
-        PLAYER_HEARTBEAT_LOG: 'false',
-        PLAYER_POP_LOG: 'false',
-        PLAYER_RELEASE_CERT_SHA256: playerReleaseCertSha256.valueAsString,
-        S3_USE_LOCAL_STORAGE: 'false',
-        S3_BUCKET: mediaBucket.bucketName,
-        S3_REGION: this.region,
-        CORS_ORIGINS: dashboardOrigins.join(','),
-        CLOUDFRONT_MEDIA_DOMAIN: mediaPublicUrl,
-        CLOUDFRONT_KEY_PAIR_ID: publicKey.publicKeyId,
-        METRICS_NAMESPACE: `Orion/${envName}`,
-        ORION_ENV: envName,
-        CLOUDWATCH_METRICS: 'true',
-      },
-      database,
-      jwtSecret,
-      cloudFrontPrivateKeySecret,
-    });
-    const apiTargetGroup = listener.addTargets('ApiTargets', {
-      port: 3001,
-      protocol: elbv2.ApplicationProtocol.HTTP,
-      targets: [apiAsg],
-      healthCheck: {
-        path: '/api/ready',
-        healthyHttpCodes: '200',
-        interval: Duration.seconds(30),
-        healthyThresholdCount: 2,
-        unhealthyThresholdCount: 3,
-        timeout: Duration.seconds(5),
-      },
-    });
+    if (backendPhase === 'active') {
+      const appSecurityGroup = new ec2.SecurityGroup(this, 'AppSecurityGroup', { vpc, allowAllOutbound: true });
+      appSecurityGroup.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(22), 'Key-only SSH for debugging');
+      databaseSecurityGroup.addIngressRule(appSecurityGroup, ec2.Port.tcp(5432), 'App PostgreSQL');
 
-    const workerAsg = this.createServiceAsg({
-      id: 'WorkerAsg',
-      name: `${prefix}-worker`,
-      vpc,
-      role: workerRole,
-      securityGroup: workerSecurityGroup,
-      imageParameter: workerImageParameter,
-      serviceName: 'worker',
-      envName,
-      logGroupName: applicationLogGroup.logGroupName,
-      min: 1,
-      max: 2,
-      environment: {
-        POP_LOG_QUEUE_URL: popLogQueue.queueUrl,
-        METRICS_NAMESPACE: `Orion/${envName}`,
-        ORION_ENV: envName,
-        CLOUDWATCH_METRICS: 'true',
-      },
-      database,
-    });
-    apiAsg.scaleOnCpuUtilization('ApiCpuScaling', { targetUtilizationPercent: 60 });
-    workerAsg.scaleOnCpuUtilization('WorkerCpuScaling', { targetUtilizationPercent: 70 });
-    workerAsg.scaleOnMetric('WorkerQueueScaling', {
-      metric: popLogQueue.metricApproximateNumberOfMessagesVisible(),
-      scalingSteps: [
-        { lower: 200, change: 1 },
-        { lower: 2000, change: 2 },
-      ],
-      adjustmentType: autoscaling.AdjustmentType.CHANGE_IN_CAPACITY,
-    });
+      const albSecurityGroup = new ec2.SecurityGroup(this, 'ApiAlbSecurityGroupV2', { vpc, allowAllOutbound: true });
+      albSecurityGroup.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'Public HTTPS');
+      albSecurityGroup.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(80), 'Redirect HTTP to HTTPS');
+      appSecurityGroup.addIngressRule(albSecurityGroup, ec2.Port.tcp(3001), 'ALB API traffic');
+      const alb = new elbv2.ApplicationLoadBalancer(this, 'ApiLoadBalancerV2', {
+        loadBalancerName: `${prefix}-api-v2`,
+        vpc,
+        internetFacing: true,
+        securityGroup: albSecurityGroup,
+        idleTimeout: Duration.seconds(60),
+      });
+      alb.addListener('HttpRedirect', {
+        port: 80,
+        defaultAction: elbv2.ListenerAction.redirect({ protocol: 'HTTPS', port: '443', permanent: true }),
+      });
+      const listener = alb.addListener('HttpsListener', {
+        port: 443,
+        protocol: elbv2.ApplicationProtocol.HTTPS,
+        certificates: [elbv2.ListenerCertificate.fromArn(apiCertificateArn)],
+        sslPolicy: elbv2.SslPolicy.RECOMMENDED_TLS,
+      });
 
-    const migratorSecurityGroup = new ec2.SecurityGroup(this, 'MigratorSecurityGroup', { vpc, allowAllOutbound: true });
-    databaseSecurityGroup.addIngressRule(migratorSecurityGroup, ec2.Port.tcp(5432), 'migration runner PostgreSQL');
-    const migrator = new codebuild.Project(this, 'MigrationProject', {
-      projectName: `${prefix}-migrate`,
-      vpc,
-      subnetSelection: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-      securityGroups: [migratorSecurityGroup],
-      environment: {
-        buildImage: codebuild.LinuxArmBuildImage.AMAZON_LINUX_2_STANDARD_3_0,
-        privileged: true,
-      },
-      environmentVariables: {
-        DB_SECRET_ARN: { value: database.secret!.secretArn },
-        DB_HOST: { value: database.dbInstanceEndpointAddress },
-        DB_PORT: { value: database.dbInstanceEndpointPort },
-      },
-      buildSpec: codebuild.BuildSpec.fromObject({
-        version: '0.2',
-        phases: {
-          build: {
-            commands: [
-              'export DB_SECRET=$(aws secretsmanager get-secret-value --secret-id "$DB_SECRET_ARN" --query SecretString --output text)',
-              'export DATABASE_URL=$(python3 -c "import json, os, urllib.parse; s=json.loads(os.environ[\'DB_SECRET\']); print(\'postgresql://%s:%s@%s:%s/orion?schema=public\' % (urllib.parse.quote(s[\'username\']), urllib.parse.quote(s[\'password\']), os.environ[\'DB_HOST\'], os.environ[\'DB_PORT\']))")',
-              'aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${IMAGE_URI%%/*}"',
-              'docker run --rm -e DATABASE_URL="$DATABASE_URL" "$IMAGE_URI" bash scripts/migrate-db.sh',
-            ],
-          },
+      const appRole = this.createInstanceRole({
+        id: 'AppRole',
+        repository: apiRepository,
+        logGroup: applicationLogGroup,
+        imageParameter: apiImageParameter,
+        jwtSecret,
+        cloudFrontSecret: cloudFrontPrivateKeySecret,
+        databaseSecret: database.secret!,
+        mediaBucket,
+        sendQueue: popLogQueue,
+        consumeQueue: popLogQueue,
+        consumeQueueDlq: deadLetterQueue,
+      });
+      workerRepository.grantPull(appRole);
+      workerImageParameter.grantRead(appRole);
+      const appAsg = this.createCombinedAsg({
+        vpc,
+        role: appRole,
+        securityGroup: appSecurityGroup,
+        database,
+        jwtSecret,
+        cloudFrontPrivateKeySecret,
+        apiImageParameter,
+        workerImageParameter,
+        logGroupName: applicationLogGroup.logGroupName,
+        apiEnvironment: {
+          PORT: '3001',
+          POP_LOG_QUEUE_URL: popLogQueue.queueUrl,
+          PLAYER_HEARTBEAT_LOG: 'false',
+          PLAYER_POP_LOG: 'false',
+          PLAYER_RELEASE_CERT_SHA256: playerReleaseCertSha256.valueAsString,
+          S3_USE_LOCAL_STORAGE: 'false',
+          S3_BUCKET: mediaBucket.bucketName,
+          S3_REGION: this.region,
+          CORS_ORIGINS: dashboardOrigins.join(','),
+          CLOUDFRONT_MEDIA_DOMAIN: mediaPublicUrl,
+          CLOUDFRONT_KEY_PAIR_ID: publicKey.publicKeyId,
+          METRICS_NAMESPACE: `Orion/${envName}`,
+          ORION_ENV: envName,
+          CLOUDWATCH_METRICS: 'true',
         },
-      }),
-    });
-    database.secret!.grantRead(migrator);
-    apiRepository.grantPull(migrator);
-    migrator.addToRolePolicy(new iam.PolicyStatement({ actions: ['ecr:GetAuthorizationToken'], resources: ['*'] }));
+        workerEnvironment: {
+          POP_LOG_QUEUE_URL: popLogQueue.queueUrl,
+          METRICS_NAMESPACE: `Orion/${envName}`,
+          ORION_ENV: envName,
+          CLOUDWATCH_METRICS: 'true',
+        },
+      });
+      const apiTargetGroup = listener.addTargets('ApiTargets', {
+        port: 3001,
+        protocol: elbv2.ApplicationProtocol.HTTP,
+        targets: [appAsg],
+        healthCheck: {
+          path: '/api/ready',
+          healthyHttpCodes: '200',
+          interval: Duration.seconds(30),
+          healthyThresholdCount: 2,
+          unhealthyThresholdCount: 3,
+          timeout: Duration.seconds(5),
+        },
+      });
+      appAsg.scaleOnCpuUtilization('AppCpuScaling', { targetUtilizationPercent: 60 });
+      appAsg.scaleOnMetric('QueueScaling', {
+        metric: popLogQueue.metricApproximateNumberOfMessagesVisible(),
+        scalingSteps: [
+          { lower: 200, change: 1 },
+          { lower: 2000, change: 2 },
+        ],
+        adjustmentType: autoscaling.AdjustmentType.CHANGE_IN_CAPACITY,
+      });
 
-    const webAcl = new wafv2.CfnWebACL(this, 'ApiWebAcl', {
-      defaultAction: { allow: {} },
-      scope: 'REGIONAL',
-      visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: `${prefix}-waf`, sampledRequestsEnabled: true },
-      rules: [
-        {
-          name: 'AWSCommonRules',
-          priority: 0,
-          overrideAction: { none: {} },
-          statement: {
-            managedRuleGroupStatement: {
-              vendorName: 'AWS',
-              name: 'AWSManagedRulesCommonRuleSet',
-              // Default CRS SizeRestrictions_BODY blocks >8KB. Player PoP flushes
-              // are ~16KB (50 logs), so they never reached Nest (ALB 403 HTML).
-              // GenericRFI_BODY blocks any JSON body containing "://", which breaks
-              // CMS "Add URL Asset" (e.g. http://65.x.x.x/stations) with ALB 403.
-              ruleActionOverrides: [
-                {
-                  name: 'SizeRestrictions_BODY',
-                  actionToUse: { count: {} },
-                },
-                {
-                  name: 'GenericRFI_BODY',
-                  actionToUse: { count: {} },
-                },
-              ],
+      const webAcl = new wafv2.CfnWebACL(this, 'ApiWebAclV2', {
+        defaultAction: { allow: {} },
+        scope: 'REGIONAL',
+        visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: `${prefix}-waf-v2`, sampledRequestsEnabled: true },
+        rules: [
+          {
+            name: 'AWSCommonRules',
+            priority: 0,
+            overrideAction: { none: {} },
+            statement: {
+              managedRuleGroupStatement: {
+                vendorName: 'AWS',
+                name: 'AWSManagedRulesCommonRuleSet',
+                ruleActionOverrides: [
+                  { name: 'SizeRestrictions_BODY', actionToUse: { count: {} } },
+                  { name: 'GenericRFI_BODY', actionToUse: { count: {} } },
+                ],
+              },
             },
+            visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: 'common-v2', sampledRequestsEnabled: true },
           },
-          visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: 'common', sampledRequestsEnabled: true },
-        },
-        {
-          name: 'RateLimit',
-          priority: 1,
-          action: { block: {} },
-          statement: { rateBasedStatement: { aggregateKeyType: 'IP', limit: 5000 } },
-          visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: 'rate-limit', sampledRequestsEnabled: true },
-        },
-      ],
-    });
-    new wafv2.CfnWebACLAssociation(this, 'ApiWebAclAssociation', {
-      resourceArn: alb.loadBalancerArn,
-      webAclArn: webAcl.attrArn,
-    });
+          {
+            name: 'RateLimitNonPlayers',
+            priority: 1,
+            action: { block: {} },
+            statement: {
+              rateBasedStatement: {
+                aggregateKeyType: 'IP',
+                limit: 5000,
+                scopeDownStatement: {
+                  notStatement: {
+                    statement: {
+                      byteMatchStatement: {
+                        fieldToMatch: { uriPath: {} },
+                        positionalConstraint: 'STARTS_WITH',
+                        searchString: '/api/player/',
+                        textTransformations: [{ priority: 0, type: 'NONE' }],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: 'rate-limit-v2', sampledRequestsEnabled: true },
+          },
+        ],
+      });
+      new wafv2.CfnWebACLAssociation(this, 'ApiWebAclAssociationV2', {
+        resourceArn: alb.loadBalancerArn,
+        webAclArn: webAcl.attrArn,
+      });
 
-    this.addAlarms({
-      prefix,
-      apiAsg,
-      workerAsg,
-      apiTargetGroup,
-      alb,
-      popLogQueue,
-      deadLetterQueue,
-      database,
-    });
-    this.addDashboard({
-      prefix,
-      envName,
-      apiAsg,
-      workerAsg,
-      apiTargetGroup,
-      alb,
-      popLogQueue,
-      deadLetterQueue,
-      database,
-    });
+      this.addAlarms({ appAsg, apiTargetGroup, alb, popLogQueue, deadLetterQueue, database });
+      this.addDashboard({ prefix, envName, appAsg, apiTargetGroup, alb, popLogQueue, deadLetterQueue, database });
+      new cdk.CfnOutput(this, 'ApiDnsTarget', { value: alb.loadBalancerDnsName });
+      new cdk.CfnOutput(this, 'AppAutoScalingGroupName', { value: appAsg.autoScalingGroupName });
+    }
 
     const amplifySsrAppUrl = `https://${dashboardBranch}.${webApp.attrDefaultDomain}`;
     new cdk.CfnOutput(this, 'ApiUrl', { value: apiPublicUrl });
     new cdk.CfnOutput(this, 'AppUrl', { value: rootDomain ? `https://${rootDomain}` : amplifySsrAppUrl });
     new cdk.CfnOutput(this, 'MediaUrl', { value: mediaPublicUrl });
-    new cdk.CfnOutput(this, 'ApiDnsTarget', { value: alb.loadBalancerDnsName });
     new cdk.CfnOutput(this, 'MediaDnsTarget', { value: mediaDistribution.distributionDomainName });
     new cdk.CfnOutput(this, 'AmplifyDefaultDomain', { value: webApp.attrDefaultDomain });
     new cdk.CfnOutput(this, 'AmplifyAppId', { value: webApp.attrAppId });
@@ -604,9 +465,6 @@ export class OrionEnvironmentStack extends Stack {
     });
     new cdk.CfnOutput(this, 'ApiRepositoryUri', { value: apiRepository.repositoryUri });
     new cdk.CfnOutput(this, 'WorkerRepositoryUri', { value: workerRepository.repositoryUri });
-    new cdk.CfnOutput(this, 'MigrationProjectName', { value: migrator.projectName });
-    new cdk.CfnOutput(this, 'ApiAutoScalingGroupName', { value: apiAsg.autoScalingGroupName });
-    new cdk.CfnOutput(this, 'WorkerAutoScalingGroupName', { value: workerAsg.autoScalingGroupName });
     new cdk.CfnOutput(this, 'ApiImageParameterName', { value: apiImageParameter.parameterName });
     new cdk.CfnOutput(this, 'WorkerImageParameterName', { value: workerImageParameter.parameterName });
     new cdk.CfnOutput(this, 'ApplicationLogGroupName', { value: applicationLogGroup.logGroupName });
@@ -645,39 +503,28 @@ export class OrionEnvironmentStack extends Stack {
     return role;
   }
 
-  private createServiceAsg(props: {
-    id: string;
-    name: string;
+  private createCombinedAsg(props: {
     vpc: ec2.Vpc;
     role: iam.Role;
     securityGroup: ec2.SecurityGroup;
-    imageParameter: ssm.StringParameter;
-    serviceName: 'api' | 'worker';
-    envName: string;
-    logGroupName: string;
-    min: number;
-    max: number;
-    containerPort?: number;
-    elbHealthCheck?: boolean;
-    environment: Record<string, string>;
     database: rds.DatabaseInstance;
-    jwtSecret?: secretsmanager.Secret;
-    cloudFrontPrivateKeySecret?: secretsmanager.Secret;
+    jwtSecret: secretsmanager.Secret;
+    cloudFrontPrivateKeySecret: secretsmanager.Secret;
+    apiImageParameter: ssm.StringParameter;
+    workerImageParameter: ssm.StringParameter;
+    logGroupName: string;
+    apiEnvironment: Record<string, string>;
+    workerEnvironment: Record<string, string>;
   }) {
-    const jwtLookup = props.jwtSecret
-      ? `JWT_SECRET=$(aws secretsmanager get-secret-value --secret-id '${props.jwtSecret.secretArn}' --query SecretString --output text --region '${this.region}' | python3 -c "import json,sys; raw=sys.stdin.read(); print(json.loads(raw)['value'] if raw.strip().startswith('{') else raw)")`
-      : 'JWT_SECRET=';
-    const cfLookup = props.cloudFrontPrivateKeySecret
-      ? `CF_KEY=$(aws secretsmanager get-secret-value --secret-id '${props.cloudFrontPrivateKeySecret.secretArn}' --query SecretString --output text --region '${this.region}')`
-      : 'CF_KEY=';
-    const portPublish = props.containerPort ? `-p ${props.containerPort}:${props.containerPort}` : '';
-    const envLines = Object.entries(props.environment).map(([key, value]) => `${key}=${value}`);
     const userData = ec2.UserData.forLinux();
     userData.addCommands(
       'dnf install -y docker amazon-cloudwatch-agent python3',
       'systemctl enable --now docker',
       'mkdir -p /etc/orion /opt/aws/amazon-cloudwatch-agent/etc',
-      `cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CW'`,
+      'chmod 700 /etc/orion',
+      "printf 'PasswordAuthentication no\\nPermitRootLogin no\\n' > /etc/ssh/sshd_config.d/99-orion.conf",
+      'systemctl restart sshd',
+      "cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CW'",
       JSON.stringify({
         metrics: {
           namespace: 'CWAgent',
@@ -691,75 +538,89 @@ export class OrionEnvironmentStack extends Stack {
       }),
       'CW',
       '/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json',
-      `cat > /opt/orion-${props.serviceName}.sh <<'SCRIPT'`,
+    );
+    const addService = (service: 'api' | 'worker', parameter: ssm.StringParameter, environment: Record<string, string>) => {
+      const envLines = Object.entries(environment).map(([key, value]) => `${key}=${value}`);
+      userData.addCommands(
+        `cat > /opt/orion-${service}.sh <<'SCRIPT'`,
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `IMAGE_URI=$(aws ssm get-parameter --name '${parameter.parameterName}' --query Parameter.Value --output text --region '${this.region}')`,
+        `DB_SECRET=$(aws secretsmanager get-secret-value --secret-id '${props.database.secret!.secretArn}' --query SecretString --output text --region '${this.region}')`,
+        `DATABASE_URL=$(DB_SECRET="$DB_SECRET" DB_HOST='${props.database.dbInstanceEndpointAddress}' DB_PORT='${props.database.dbInstanceEndpointPort}' python3 -c "import json, os, urllib.parse; s=json.loads(os.environ['DB_SECRET']); print('postgresql://%s:%s@%s:%s/orion?schema=public' % (urllib.parse.quote(s['username']), urllib.parse.quote(s['password']), os.environ['DB_HOST'], os.environ['DB_PORT']))")`,
+        ...(service === 'api' ? [
+          `JWT_SECRET=$(aws secretsmanager get-secret-value --secret-id '${props.jwtSecret.secretArn}' --query SecretString --output text --region '${this.region}' | python3 -c "import json,sys; raw=sys.stdin.read(); print(json.loads(raw)['value'] if raw.strip().startswith('{') else raw)")`,
+          `aws secretsmanager get-secret-value --secret-id '${props.cloudFrontPrivateKeySecret.secretArn}' --query SecretString --output text --region '${this.region}' > /etc/orion/cloudfront.pem`,
+          'chmod 600 /etc/orion/cloudfront.pem',
+        ] : []),
+        `cat > /etc/orion/${service}.env <<EOF`,
+        'DATABASE_URL=$DATABASE_URL',
+        ...(service === 'api' ? ['JWT_SECRET=$JWT_SECRET', 'CLOUDFRONT_PRIVATE_KEY_FILE=/etc/orion/cloudfront.pem'] : []),
+        ...envLines,
+        'NODE_ENV=production',
+        `AWS_REGION=${this.region}`,
+        `AWS_DEFAULT_REGION=${this.region}`,
+        'EOF',
+        `chmod 600 /etc/orion/${service}.env`,
+        `aws ecr get-login-password --region '${this.region}' | docker login --username AWS --password-stdin "${'$'}{IMAGE_URI%%/*}"`,
+        'for i in $(seq 1 30); do docker pull "$IMAGE_URI" && break; sleep 20; done',
+        `docker rm -f orion-${service} || true`,
+        `exec docker run --name orion-${service} --env-file /etc/orion/${service}.env ${service === 'api' ? '-p 3001:3001 -v /etc/orion/cloudfront.pem:/etc/orion/cloudfront.pem:ro' : ''} --log-driver=awslogs --log-opt awslogs-region=${this.region} --log-opt awslogs-group=${props.logGroupName} --log-opt awslogs-stream=${service}-$(hostname) "$IMAGE_URI"`,
+        'SCRIPT',
+        `chmod +x /opt/orion-${service}.sh`,
+        `cat > /etc/systemd/system/orion-${service}.service <<EOF`,
+        '[Unit]',
+        'After=docker.service',
+        'Requires=docker.service',
+        '[Service]',
+        `ExecStart=/opt/orion-${service}.sh`,
+        'Restart=always',
+        'RestartSec=5',
+        '[Install]',
+        'WantedBy=multi-user.target',
+        'EOF',
+        'systemctl daemon-reload',
+        `systemctl enable --now orion-${service}`,
+      );
+    };
+    addService('api', props.apiImageParameter, props.apiEnvironment);
+    addService('worker', props.workerImageParameter, props.workerEnvironment);
+    userData.addCommands(
+      "cat > /opt/orion-migrate.sh <<'SCRIPT'",
       '#!/usr/bin/env bash',
       'set -euo pipefail',
-      `IMAGE_URI=$(aws ssm get-parameter --name '${props.imageParameter.parameterName}' --query Parameter.Value --output text --region '${this.region}')`,
-      `DB_SECRET=$(aws secretsmanager get-secret-value --secret-id '${props.database.secret!.secretArn}' --query SecretString --output text --region '${this.region}')`,
-      jwtLookup,
-      cfLookup,
-      `export DATABASE_URL=$(DB_SECRET="$DB_SECRET" DB_HOST='${props.database.dbInstanceEndpointAddress}' DB_PORT='${props.database.dbInstanceEndpointPort}' python3 -c "import json, os, urllib.parse; s=json.loads(os.environ['DB_SECRET']); print('postgresql://%s:%s@%s:%s/orion?schema=public' % (urllib.parse.quote(s['username']), urllib.parse.quote(s['password']), os.environ['DB_HOST'], os.environ['DB_PORT']))")`,
-      'cat > /etc/orion/service.env <<EOF',
-      'DATABASE_URL=$DATABASE_URL',
-      'JWT_SECRET=$JWT_SECRET',
-      'CLOUDFRONT_PRIVATE_KEY_FILE=/etc/orion/cloudfront.pem',
-      ...envLines,
-      'NODE_ENV=production',
-      `AWS_REGION=${this.region}`,
-      `AWS_DEFAULT_REGION=${this.region}`,
-      'EOF',
-      'printf "%s\\n" "$CF_KEY" > /etc/orion/cloudfront.pem',
+      'IMAGE_URI="$1"',
       `aws ecr get-login-password --region '${this.region}' | docker login --username AWS --password-stdin "${'$'}{IMAGE_URI%%/*}"`,
-      'for i in $(seq 1 30); do docker pull "$IMAGE_URI" && break; sleep 20; done',
-      `docker rm -f orion-${props.serviceName} || true`,
-      `exec docker run --name orion-${props.serviceName} --env-file /etc/orion/service.env ${portPublish} -v /etc/orion/cloudfront.pem:/etc/orion/cloudfront.pem:ro --log-driver=awslogs --log-opt awslogs-region=${this.region} --log-opt awslogs-group=${props.logGroupName} --log-opt awslogs-stream=${props.serviceName}-$(hostname) "$IMAGE_URI"`,
+      'docker pull "$IMAGE_URI"',
+      'docker run --rm --env-file /etc/orion/api.env "$IMAGE_URI" bash scripts/migrate-db.sh',
       'SCRIPT',
-      `chmod +x /opt/orion-${props.serviceName}.sh`,
-      `cat > /etc/systemd/system/orion-${props.serviceName}.service <<EOF`,
-      '[Unit]',
-      'After=docker.service',
-      'Requires=docker.service',
-      '[Service]',
-      `ExecStart=/opt/orion-${props.serviceName}.sh`,
-      'Restart=always',
-      'RestartSec=5',
-      '[Install]',
-      'WantedBy=multi-user.target',
-      'EOF',
-      'systemctl daemon-reload',
-      `systemctl enable --now orion-${props.serviceName}`,
+      'chmod +x /opt/orion-migrate.sh',
     );
 
-    const launchTemplate = new ec2.LaunchTemplate(this, `${props.id}LaunchTemplate`, {
+    const launchTemplate = new ec2.LaunchTemplate(this, 'AppLaunchTemplate', {
       instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.SMALL),
       machineImage: ec2.MachineImage.latestAmazonLinux2023({ cpuType: ec2.AmazonLinuxCpuType.ARM_64 }),
       role: props.role,
       securityGroup: props.securityGroup,
       userData,
+      keyPair: ec2.KeyPair.fromKeyPairName(this, 'DebugKey', 'orion-debug'),
+      associatePublicIpAddress: true,
       requireImdsv2: true,
     });
-
-    return new autoscaling.AutoScalingGroup(this, props.id, {
-      autoScalingGroupName: props.name,
+    return new autoscaling.AutoScalingGroup(this, 'AppAsg', {
+      autoScalingGroupName: 'orion-app',
       vpc: props.vpc,
-      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
       launchTemplate,
-      minCapacity: props.min,
-      maxCapacity: props.max,
-      healthCheck: props.elbHealthCheck
-        ? autoscaling.HealthCheck.elb({ grace: Duration.minutes(10) })
-        : autoscaling.HealthCheck.ec2({ grace: Duration.minutes(10) }),
-      updatePolicy: autoscaling.UpdatePolicy.rollingUpdate({
-        minInstancesInService: props.elbHealthCheck ? 1 : 0,
-        maxBatchSize: 1,
-      }),
+      minCapacity: 1,
+      maxCapacity: 3,
+      healthCheck: autoscaling.HealthCheck.elb({ grace: Duration.minutes(10) }),
+      updatePolicy: autoscaling.UpdatePolicy.rollingUpdate({ minInstancesInService: 1, maxBatchSize: 1 }),
     });
   }
 
   private addAlarms(props: {
-    prefix: string;
-    apiAsg: autoscaling.AutoScalingGroup;
-    workerAsg: autoscaling.AutoScalingGroup;
+    appAsg: autoscaling.AutoScalingGroup;
     apiTargetGroup: elbv2.ApplicationTargetGroup;
     alb: elbv2.ApplicationLoadBalancer;
     popLogQueue: sqs.Queue;
@@ -793,10 +654,8 @@ export class OrionEnvironmentStack extends Stack {
         comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       });
 
-    asgCpu(props.apiAsg, 'ApiCpuAlarm');
-    asgCpu(props.workerAsg, 'WorkerCpuAlarm');
-    asgMemory(props.apiAsg, 'ApiMemoryAlarm');
-    asgMemory(props.workerAsg, 'WorkerMemoryAlarm');
+    asgCpu(props.appAsg, 'AppCpuAlarm');
+    asgMemory(props.appAsg, 'AppMemoryAlarm');
 
     new cloudwatch.Alarm(this, 'ApiUnhealthyTargetsAlarm', {
       metric: props.apiTargetGroup.metricUnhealthyHostCount(),
@@ -857,8 +716,7 @@ export class OrionEnvironmentStack extends Stack {
   private addDashboard(props: {
     prefix: string;
     envName: string;
-    apiAsg: autoscaling.AutoScalingGroup;
-    workerAsg: autoscaling.AutoScalingGroup;
+    appAsg: autoscaling.AutoScalingGroup;
     apiTargetGroup: elbv2.ApplicationTargetGroup;
     alb: elbv2.ApplicationLoadBalancer;
     popLogQueue: sqs.Queue;
