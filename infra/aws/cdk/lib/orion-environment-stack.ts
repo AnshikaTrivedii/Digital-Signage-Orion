@@ -183,7 +183,18 @@ export class OrionEnvironmentStack extends Stack {
       removalPolicy: RemovalPolicy.SNAPSHOT,
       publiclyAccessible: false,
     });
-
+    // The original DB entered the terminal inaccessible-encryption-credentials
+    // state. Restore its final snapshot while preserving the existing secret and
+    // the old DB resource until the replacement has been verified.
+    const databaseResource = database.node.defaultChild as rds.CfnDBInstance;
+    databaseResource.addPropertyOverride(
+      'DBSnapshotIdentifier',
+      'rds-final:orion-databaseb269d8bb-piti9kjgjmky-db-jh4u47swsart5btbw6dcfnthpm',
+    );
+    for (const property of ['DBName', 'MasterUsername', 'MasterUserPassword', 'StorageEncrypted']) {
+      databaseResource.addPropertyDeletionOverride(property);
+    }
+    databaseResource.applyRemovalPolicy(RemovalPolicy.RETAIN);
     const opsTopic = new sns.Topic(this, 'OpsTopic', { displayName: `${prefix}-ops` });
     new rds.CfnEventSubscription(this, 'DatabaseEventSubscription', {
       snsTopicArn: opsTopic.topicArn,
