@@ -84,6 +84,7 @@ export class OrionGithubOidcStack extends Stack {
           'codebuild:StartBuild',
           'codebuild:BatchGetBuilds',
           'cloudformation:DescribeStacks',
+          'acm:DescribeCertificate',
         ],
         resources: ['*'],
       }),
