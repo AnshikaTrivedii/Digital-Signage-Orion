@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { useAuth } from "./AuthProvider";
+import { useTheme } from "@/components/ThemeProvider";
 import { OrionLogo } from "@/components/shared/OrionLogo";
 import { LAYOUT_DESIGNER_ENABLED } from "@/lib/feature-flags";
 
@@ -32,6 +33,7 @@ export default function Sidebar({ isOpen, close }: { isOpen: boolean, close: () 
     const pathname = usePathname();
     const router = useRouter();
     const { logout, user } = useAuth();
+    const { theme } = useTheme();
 
     if (pathname === "/login") return null;
 
@@ -40,7 +42,7 @@ export default function Sidebar({ isOpen, close }: { isOpen: boolean, close: () 
             {/* Brand */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 32, marginTop: 8, paddingLeft: 4 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                    <OrionLogo height={92} />
+                    <OrionLogo height={92} dark={theme === "dark"} />
                 </div>
                 <button className="mobile-only btn-icon-soft" onClick={close}>
                     <X size={20} />

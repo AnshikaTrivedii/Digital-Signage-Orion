@@ -150,13 +150,7 @@ export default function LoginPage() {
 
             <section className={styles.hero} aria-label="Spectra digital signage" data-testid="login-hero">
                 <div className={styles.heroBrand}>
-                    <span className={styles.brandMark}>
-                        <OrionLogo height={52} priority />
-                    </span>
-                    <div>
-                        <p className={styles.brandName}>Spectra</p>
-                        <p className={styles.brandTag}>Digital signage</p>
-                    </div>
+                    <OrionLogo height={120} priority transparent className={styles.brandMark} />
                 </div>
                 <div className={styles.wallStage}>
                     <SignageHero />
@@ -182,7 +176,7 @@ export default function LoginPage() {
                 <div className={styles.panelGlow} aria-hidden="true" />
                 <div className={styles.card} id="login-form" data-testid="login-card">
                     <span className={`${styles.cardLogo} ${styles.reveal}`} style={{ "--d": "0.25s" } as React.CSSProperties}>
-                        <OrionLogo height={84} priority />
+                        <OrionLogo height={170} priority transparent />
                     </span>
                     <p className={`${styles.cardKicker} ${styles.reveal}`} style={{ "--d": "0.35s" } as React.CSSProperties}>
                         <span className={styles.kickerDot} />
