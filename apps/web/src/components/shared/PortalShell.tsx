@@ -207,7 +207,7 @@ export function PortalShell({ children, portal, navItems }: PortalShellProps) {
                     <div className="sidebar-brand-row">
                         <Link href={homePath} className="sidebar-brand" title="Spectra">
                             <span className="sidebar-brand-logo">
-                                <OrionLogo height={isDesktopSidebarCollapsed ? 52 : 92} mark={isDesktopSidebarCollapsed} priority />
+                                <OrionLogo height={isDesktopSidebarCollapsed ? 52 : 92} mark={isDesktopSidebarCollapsed} dark={theme === "dark"} priority />
                             </span>
                             {!isDesktopSidebarCollapsed && (
                                 <span className="sidebar-brand-copy">
