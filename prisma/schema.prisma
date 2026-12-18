@@ -866,3 +866,20 @@ model DeviceSystemLog {
   @@index([deviceId, createdAt])
   @@index([deviceId, category])
 }
+
+/// Public “Book a Demo” enquiries from the Spectra marketing landing page.
+model DemoEnquiry {
+  id              String   @id @default(cuid())
+  fullName        String
+  companyName     String
+  businessEmail   String
+  phoneNumber     String
+  numberOfScreens String
+  message         String
+  sourceIp        String?
+  userAgent       String?
+  createdAt       DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([businessEmail])
+}

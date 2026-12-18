@@ -184,20 +184,28 @@ a { color: inherit; text-decoration: none; }
 :root[data-theme="dark"] .app-sidebar:not(.collapsed) .sidebar-brand:hover {
   opacity: 1;
 }
-/* The collapse button floats over the logo's empty top-right corner so the logo can use the full row width */
-:root[data-theme="dark"] .app-sidebar:not(.collapsed) .sidebar-brand-row {
+/* Expanded sidebar, both themes: same logo size. The collapse button floats over the logo's empty top-right corner so the logo can use the full row width */
+.app-sidebar:not(.collapsed) .sidebar-brand-row {
   position: relative;
 }
-:root[data-theme="dark"] .app-sidebar:not(.collapsed) .sidebar-brand-row .sidebar-collapse-btn {
+.app-sidebar:not(.collapsed) .sidebar-brand-row .sidebar-collapse-btn {
   position: absolute;
   top: 0;
   right: 0;
   z-index: 2;
 }
-:root[data-theme="dark"] .app-sidebar:not(.collapsed) .sidebar-brand-logo img {
-  height: 130px !important;
+.app-sidebar:not(.collapsed) .sidebar-brand-logo {
+  max-width: none;
+  overflow: visible;
+}
+.app-sidebar:not(.collapsed) .sidebar-brand-logo img {
+  height: 104px !important;
   width: auto !important;
   max-width: none !important;
+}
+/* Light theme keeps its white card, without padding so it stays inside the sidebar */
+:root[data-theme="light"] .app-sidebar:not(.collapsed) .sidebar-brand-logo {
+  padding: 0;
 }
 .sidebar-brand-copy {
   display: flex;

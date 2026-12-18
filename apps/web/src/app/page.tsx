@@ -1,34 +1,12 @@
-"use client";
+import type { Metadata } from "next";
+import { LandingPage } from "@/components/landing/LandingPage";
 
-import { useEffect } from "react";
-import { useRouter } from "next/navigation";
-import { useAuth } from "@/components/AuthProvider";
+export const metadata: Metadata = {
+    title: "Orion Spectra | LED Content Management System",
+    description:
+        "Orion Spectra is a centralized LED CMS to create, manage, schedule, publish and monitor digital displays from one platform.",
+};
 
-export default function RootRedirectPage() {
-    const router = useRouter();
-    const { user, isLoading } = useAuth();
-
-    const hasElevatedDashboardAccess = ["SUPER_ADMIN", "PLATFORM_ADMIN"].includes(user?.platformRole ?? "");
-
-    useEffect(() => {
-        if (isLoading) return;
-        if (!user) {
-            router.replace("/login");
-            return;
-        }
-
-        if (user.memberships.length > 0 || hasElevatedDashboardAccess) {
-            router.replace("/app");
-            return;
-        }
-
-        if (["SUPER_ADMIN", "PLATFORM_ADMIN", "SALES", "SUPPORT"].includes(user.platformRole ?? "")) {
-            router.replace("/platform");
-            return;
-        }
-
-        router.replace("/login");
-    }, [hasElevatedDashboardAccess, isLoading, router, user]);
-
-    return null;
+export default function HomePage() {
+    return <LandingPage />;
 }

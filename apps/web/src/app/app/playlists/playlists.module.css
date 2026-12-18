@@ -506,11 +506,17 @@
   max-height: 85vh;
   overflow: auto;
   border-radius: 18px;
+  background: hsl(var(--bg-surface));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .modalNarrow {
   max-width: 440px;
   padding: 28px;
+  background: hsl(var(--bg-surface));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .modalHeader {
@@ -557,7 +563,7 @@
   margin-bottom: 16px;
   border-radius: 12px;
   border: 1px solid hsla(var(--border-subtle), 0.7);
-  background: hsla(var(--bg-base), 0.35);
+  background: hsl(var(--bg-base));
 }
 
 .panelHint {
