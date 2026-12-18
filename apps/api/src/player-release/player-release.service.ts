@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { DeviceAppUpdateState, PlayerReleaseStatus } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { execFile } from 'child_process';
@@ -15,11 +15,25 @@ const run = promisify(execFile);
 const MAX_APK_BYTES = 200 * 1024 * 1024;
 const STATES = Object.values(DeviceAppUpdateState);
 
+function toolErrorCode(error: unknown): string {
+  if (!(error instanceof Error)) return 'unknown';
+  const code = (error as Error & { code?: string | number }).code;
+  return code === undefined ? 'unknown' : String(code);
+}
+
 export async function inspectPlayerApk(path: string) {
-  const [{ stdout: badge }, { stdout: signature }] = await Promise.all([
-    run('aapt', ['dump', 'badging', path], { maxBuffer: 2_000_000 }),
-    run('apksigner', ['verify', '--print-certs', path], { maxBuffer: 2_000_000 }),
-  ]);
+  let badge: string;
+  let signature: string;
+  try {
+    ({ stdout: badge } = await run('aapt', ['dump', 'badging', path], { maxBuffer: 2_000_000 }));
+  } catch (error) {
+    throw new BadRequestException(`APK metadata inspection failed (aapt: ${toolErrorCode(error)})`);
+  }
+  try {
+    ({ stdout: signature } = await run('apksigner', ['verify', '--print-certs', path], { maxBuffer: 2_000_000 }));
+  } catch (error) {
+    throw new BadRequestException(`APK signature inspection failed (apksigner: ${toolErrorCode(error)})`);
+  }
   return parsePlayerApkMetadata(badge, signature);
 }
 
@@ -40,6 +54,8 @@ export function parsePlayerApkMetadata(badge: string, signature: string) {
 
 @Injectable()
 export class PlayerReleaseService {
+  private readonly logger = new Logger(PlayerReleaseService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly s3: S3Service,
@@ -130,7 +146,9 @@ export class PlayerReleaseService {
       let metadata: Awaited<ReturnType<typeof inspectPlayerApk>>;
       try {
         metadata = await inspectPlayerApk(path);
-      } catch {
+      } catch (error) {
+        this.logger.error('APK inspection failed', error instanceof Error ? error.stack : String(error));
+        if (error instanceof BadRequestException) throw error;
         throw new BadRequestException('APK verification failed; check package, signature, and Android build tools');
       }
       if (metadata.certificate !== expectedCert) {
