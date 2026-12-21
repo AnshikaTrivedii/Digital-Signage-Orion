@@ -1017,3 +1017,20 @@ model BillingWebhookEvent {
   @@unique([provider, providerAccountRef, mode, providerEventRef])
   @@index([status, receivedAt])
 }
+
+/// Public “Book a Demo” enquiries from the Spectra marketing landing page.
+model DemoEnquiry {
+  id              String   @id @default(cuid())
+  fullName        String
+  companyName     String
+  businessEmail   String
+  phoneNumber     String
+  numberOfScreens String
+  message         String
+  sourceIp        String?
+  userAgent       String?
+  createdAt       DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([businessEmail])
+}

@@ -133,8 +133,13 @@ function typeMeta(type: string) {
 }
 
 const inputStyle: React.CSSProperties = {
-    width: "100%", padding: "10px 14px", borderRadius: 10, background: "hsl(var(--bg-base) / 0.8)",
+    width: "100%", padding: "10px 14px", borderRadius: 10, background: "hsl(var(--bg-surface-elevated))",
     border: "1px solid hsl(var(--border-subtle))", color: "hsl(var(--text-primary))", fontSize: "0.9rem", outline: "none",
+};
+
+const modalPanelStyle: React.CSSProperties = {
+    background: "hsl(var(--bg-surface))",
+    color: "hsl(var(--text-primary))",
 };
 
 // ---------------------------------------------------------------------------
@@ -185,7 +190,7 @@ function FolderPickerDialog({
             style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.78)", backdropFilter: "blur(12px)", zIndex: 120, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
             onClick={onCancel}>
             <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                className="glass-panel" style={{ width: "100%", maxWidth: 520, padding: 28 }} onClick={(e) => e.stopPropagation()}>
+                className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 520, padding: 28 }} onClick={(e) => e.stopPropagation()}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
                     <h2 style={{ fontSize: "1.25rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 10 }}>
                         <FolderInput size={22} style={{ color: "hsl(var(--accent-primary))" }} /> {title}
@@ -205,7 +210,7 @@ function FolderPickerDialog({
                     ))}
                 </div>
 
-                <div style={{ minHeight: 180, maxHeight: 280, overflowY: "auto", background: "hsl(var(--bg-base) / 0.4)", borderRadius: 12, padding: 12, marginBottom: 20 }}>
+                <div style={{ minHeight: 180, maxHeight: 280, overflowY: "auto", background: "hsl(var(--bg-surface-elevated))", borderRadius: 12, padding: 12, marginBottom: 20 }}>
                     {isLoading ? (
                         <div style={{ display: "flex", justifyContent: "center", padding: 40 }}><Loader2 size={24} className="animate-spin-slow" style={{ color: "hsl(var(--accent-primary))" }} /></div>
                     ) : visibleFolders.length === 0 ? (
@@ -935,14 +940,14 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.74)", backdropFilter: "blur(12px)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => !isCreatingFolder && setIsNewFolderOpen(false)}>
                         <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 440, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 440, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
                                 <h2 style={{ fontSize: "1.4rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 12 }}>
                                     <FolderPlus style={{ color: "hsl(var(--accent-primary))" }} size={26} /> New Folder
                                 </h2>
                                 <button className="btn-icon-soft" onClick={() => setIsNewFolderOpen(false)} disabled={isCreatingFolder}><X size={22} /></button>
                             </div>
-                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-muted))", marginBottom: 12 }}>
+                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-secondary))", marginBottom: 12 }}>
                                 Creating inside: <strong style={{ color: "hsl(var(--text-primary))" }}>{currentFolderId === null ? "Root" : (breadcrumbs[breadcrumbs.length - 1]?.name ?? "current folder")}</strong>
                             </p>
                             <input
@@ -984,7 +989,7 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.74)", backdropFilter: "blur(12px)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => !isCreatingUrl && setIsUrlModalOpen(false)}>
                         <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 28 }}>
                                 <h2 style={{ fontSize: "1.5rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 12 }}>
                                     <Globe style={{ color: "hsl(var(--accent-primary))" }} size={28} /> Add URL Asset
@@ -1027,14 +1032,14 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.74)", backdropFilter: "blur(12px)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => setIsUploadOpen(false)}>
                         <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 28 }}>
                                 <h2 style={{ fontSize: "1.5rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 12 }}>
                                     <CloudUpload style={{ color: "hsl(var(--accent-primary))" }} size={28} /> Asset Ingestion
                                 </h2>
                                 <button className="btn-icon-soft" onClick={() => setIsUploadOpen(false)}><X size={24} /></button>
                             </div>
-                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-muted))", marginBottom: 16 }}>
+                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-secondary))", marginBottom: 16 }}>
                                 Uploading into: <strong style={{ color: "hsl(var(--text-primary))" }}>{currentFolderId === null ? "Root" : (breadcrumbs[breadcrumbs.length - 1]?.name ?? "current folder")}</strong>
                             </p>
                             <div onDragEnter={handleDrag} onDragLeave={handleDrag} onDragOver={handleDrag} onDrop={handleDrop}
@@ -1042,14 +1047,17 @@ export default function AssetsPage() {
                                 style={{
                                     width: "100%", height: 220, border: "2px dashed", borderRadius: 16, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", cursor: "pointer",
                                     borderColor: dragActive ? "hsl(var(--accent-primary))" : "hsl(var(--border-strong) / 0.6)",
-                                    background: dragActive ? "hsl(var(--accent-primary) / 0.1)" : "hsl(var(--bg-base) / 0.4)"
+                                    background: dragActive
+                                        ? "color-mix(in srgb, hsl(var(--accent-primary)) 16%, hsl(var(--bg-surface)))"
+                                        : "hsl(var(--bg-surface))",
+                                    color: "hsl(var(--text-primary))"
                                 }}>
                                 <input ref={fileInputRef} type="file" multiple accept={ASSET_UPLOAD_ACCEPT} style={{ display: "none" }} onChange={e => handleFileUpload(e.target.files)} />
-                                <div style={{ width: 64, height: 64, borderRadius: "50%", background: "hsl(var(--bg-surface-elevated) / 0.8)", display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 16, color: "hsl(var(--accent-primary))" }}>
+                                <div style={{ width: 64, height: 64, borderRadius: "50%", background: "hsl(var(--bg-surface-elevated))", display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 16, color: "hsl(var(--accent-primary))", border: "1px solid hsl(var(--border-subtle))" }}>
                                     <UploadCloud size={32} />
                                 </div>
-                                <p style={{ fontWeight: 600, fontSize: "1.1rem" }}>{dragActive ? "Drop to sync" : "Drop media here"}</p>
-                                <p style={{ fontSize: "0.85rem", color: "hsl(var(--text-muted))", marginTop: 4 }}>or browse local file system</p>
+                                <p style={{ fontWeight: 600, fontSize: "1.1rem", color: "hsl(var(--text-primary))" }}>{dragActive ? "Drop to sync" : "Drop media here"}</p>
+                                <p style={{ fontSize: "0.85rem", color: "hsl(var(--text-secondary))", marginTop: 4 }}>or browse local file system</p>
                             </div>
                             <div style={{ marginTop: 24, padding: "12px 16px", background: "hsl(var(--status-info) / 0.1)", borderRadius: 10, display: "flex", gap: 12, alignItems: "flex-start" }}>
                                 <AlertCircle size={18} style={{ color: "hsl(var(--status-info))", flexShrink: 0, marginTop: 2 }} />
@@ -1071,7 +1079,7 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.82)", backdropFilter: "blur(20px)", zIndex: 110, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => setSelectedAsset(null)}>
                         <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 640, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 640, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
                                 <h2 style={{ fontSize: "1.25rem", fontWeight: 700 }}>Asset Inspector</h2>
                                 <button className="btn-icon-soft" onClick={() => setSelectedAsset(null)}><X size={24} /></button>
@@ -1331,9 +1339,9 @@ export default function AssetsPage() {
                     gap: 5px;
                     padding: 4px 9px;
                     border-radius: 999px;
-                    background: hsl(var(--overlay-base) / 0.72);
+                    background: hsl(var(--overlay-base) / 0.88);
                     border: 1px solid hsl(var(--asset-tone) / 0.4);
-                    color: hsl(var(--text-primary));
+                    color: #fff;
                     font-size: 0.66rem;
                     font-weight: 700;
                     letter-spacing: 0.03em;
@@ -1347,8 +1355,8 @@ export default function AssetsPage() {
                     z-index: 3;
                     padding: 3px 8px;
                     border-radius: 6px;
-                    background: hsl(var(--overlay-base) / 0.75);
-                    color: hsl(var(--surface-contrast));
+                    background: hsl(var(--overlay-base) / 0.82);
+                    color: #fff;
                     font-size: 0.7rem;
                     font-weight: 600;
                 }
