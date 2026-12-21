@@ -1,6 +1,7 @@
 import type { PlatformRoleValue, OrganizationRoleValue } from '../constants/access';
 
 export type RequestActor = {
+  authScope?: 'platform';
   userId: string;
   email: string;
   fullName: string;

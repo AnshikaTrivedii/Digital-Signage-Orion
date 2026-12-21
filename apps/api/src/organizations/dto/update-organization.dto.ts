@@ -12,7 +12,7 @@ export class UpdateOrganizationDto {
 
   @IsOptional()
   @IsEmail()
-  primaryContactEmail?: string;
+  primaryContactEmail?: string | null;
 
   @IsOptional()
   @IsString()

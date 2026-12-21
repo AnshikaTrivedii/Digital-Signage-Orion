@@ -1,10 +1,12 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, UnauthorizedException, ForbiddenException } from '@nestjs/common';
 import { RequestWithActor } from '../common/interfaces/request-with-actor.interface';
+import { Reflector } from '@nestjs/core';
+import { PLATFORM_SESSION_ROUTE } from './platform-session.decorator';
 import { AuthService } from './auth.service';
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService, private readonly reflector: Reflector) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<RequestWithActor>();
@@ -23,6 +25,9 @@ export class JwtAuthGuard implements CanActivate {
       organizationSlug: typeof organizationSlugHeader === 'string' ? organizationSlugHeader : undefined,
     });
 
+    if (request.actor.authScope === 'platform' && !this.reflector.getAllAndOverride<boolean>(PLATFORM_SESSION_ROUTE, [context.getHandler(), context.getClass()])) {
+      throw new ForbiddenException('Staff sessions are only valid on platform routes');
+    }
     return true;
   }
 }

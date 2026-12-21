@@ -100,7 +100,7 @@ CLOUDFRONT_PRIVATE_KEY=
 POP_LOG_QUEUE_URL=
 CLOUDWATCH_METRICS=false
 ORION_ENV=development
-CORS_ORIGINS=http://localhost:3000
+CORS_ORIGINS=http://localhost:3000,http://localhost:3005,http://127.0.0.1:3000,http://127.0.0.1:3005,http://${LOCAL_HOST}:3000,http://${LOCAL_HOST}:3005
 EOF
 }
 

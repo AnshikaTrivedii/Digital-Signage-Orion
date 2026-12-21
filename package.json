@@ -27,7 +27,10 @@
     "db:seed": "ORION_SEED_DEMO_DATA=true npx prisma db seed",
     "start:api": "bash scripts/start-api.sh",
     "db:migrate": "npx prisma migrate dev",
-    "db:reset": "npx prisma migrate reset"
+    "db:reset": "npx prisma migrate reset",
+    "test:platform": "npm run build:api && node --test scripts/platform-billing.test.cjs",
+    "billing:reconcile": "node scripts/reconcile-billing.cjs",
+    "billing:test-event": "node scripts/send-billing-test-event.cjs"
   },
   "prisma": {
     "seed": "npx tsx prisma/seed.ts"

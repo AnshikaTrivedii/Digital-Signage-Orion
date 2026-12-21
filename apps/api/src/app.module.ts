@@ -1,3 +1,5 @@
+import { PlatformModule } from './platform/platform.module';
+import { BillingModule } from './billing/billing.module';
 import { Module } from '@nestjs/common';
 import { AppService } from './app.service';
 import { AssetsModule } from './assets/assets.module';
@@ -18,6 +20,8 @@ import { UsersModule } from './users/users.module';
 @Module({
   imports: [
     PrismaModule,
+    PlatformModule,
+    BillingModule,
     ObservabilityModule,
     S3Module,
     SyncModule,

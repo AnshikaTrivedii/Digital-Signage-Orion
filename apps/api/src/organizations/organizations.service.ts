@@ -1,3 +1,4 @@
+import { lockOrganization } from '../common/organization-lock';
 import {
   BadRequestException,
   ConflictException,
@@ -123,7 +124,7 @@ export class OrganizationsService {
       throw new NotFoundException('Organization not found');
     }
 
-    return organization;
+    return { ...organization, invitations: organization.invitations.map(({ token: _token, ...invitation }) => invitation) };
   }
 
   async activateOrganization(actor: RequestActor, organizationId: string, dto: ActivateOrganizationDto) {
@@ -151,7 +152,9 @@ export class OrganizationsService {
   }
 
   async updateOrganization(actor: RequestActor, organizationId: string, dto: UpdateOrganizationDto) {
-    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId } });
+    return this.prisma.$transaction(async tx => {
+    await lockOrganization(tx, organizationId);
+    const organization = await tx.organization.findUnique({ where: { id: organizationId } });
     if (!organization) {
       throw new NotFoundException('Organization not found');
     }
@@ -159,7 +162,7 @@ export class OrganizationsService {
     const data: {
       name?: string;
       primaryContactName?: string;
-      primaryContactEmail?: string;
+      primaryContactEmail?: string | null;
       salesNotes?: string;
       deviceLimit?: number | null;
     } = {};
@@ -170,13 +173,13 @@ export class OrganizationsService {
       data.name = name;
     }
     if (typeof dto.primaryContactName === 'string') data.primaryContactName = dto.primaryContactName.trim();
-    if (typeof dto.primaryContactEmail === 'string') data.primaryContactEmail = dto.primaryContactEmail.toLowerCase();
+    if ('primaryContactEmail' in dto) data.primaryContactEmail = dto.primaryContactEmail?.trim().toLowerCase() || null;
     if (typeof dto.salesNotes === 'string') data.salesNotes = dto.salesNotes;
 
     if ('deviceLimit' in dto) {
       const nextLimit = dto.deviceLimit ?? null;
       if (nextLimit !== null) {
-        const deviceCount = await this.prisma.device.count({ where: { organizationId } });
+        const deviceCount = await tx.device.count({ where: { organizationId } });
         if (nextLimit < deviceCount) {
           throw new BadRequestException(
             `Device limit cannot be lower than the ${deviceCount} device${deviceCount === 1 ? '' : 's'} already registered`,
@@ -190,12 +193,13 @@ export class OrganizationsService {
       return organization;
     }
 
-    const updated = await this.prisma.organization.update({
+    const updated = await tx.organization.update({
       where: { id: organizationId },
       data,
     });
 
-    await this.auditService.log({
+    if ('deviceLimit' in dto) await tx.organizationSubscription.updateMany({ where: { organizationId, current: true }, data: { deviceLimit: updated.deviceLimit } });
+    await tx.auditLog.create({ data: {
       actorUserId: actor.userId,
       organizationId,
       action: 'organization.updated',
@@ -207,9 +211,10 @@ export class OrganizationsService {
         previousDeviceLimit: organization.deviceLimit,
         deviceLimit: updated.deviceLimit,
       },
-    });
+    } });
 
     return updated;
+    });
   }
 
   async inviteFirstAdmin(actor: RequestActor, organizationId: string, dto: InviteFirstAdminDto) {
@@ -291,7 +296,7 @@ export class OrganizationsService {
       throw new NotFoundException('Organization not found');
     }
 
-    return organization;
+    return { ...organization, invitations: organization.invitations.map(({ token: _token, ...invitation }) => invitation) };
   }
 
   async inviteMember(actor: RequestActor, organizationId: string, dto: InviteMemberDto) {
@@ -354,15 +359,8 @@ export class OrganizationsService {
         },
       }));
 
-    if (existingUser) {
-      await this.prisma.user.update({
-        where: { id: existingUser.id },
-        data: {
-          fullName: dto.fullName,
-          passwordHash,
-          status: UserStatus.ACTIVE,
-        },
-      });
+    if (existingUser && (existingUser.platformRole || existingUser.status !== UserStatus.ACTIVE)) {
+      throw new ConflictException('Cannot add a staff or unavailable account as a customer member');
     }
 
     const membership = await this.prisma.organizationMembership.create({

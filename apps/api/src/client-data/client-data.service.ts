@@ -1,3 +1,4 @@
+import { lockOrganization } from '../common/organization-lock';
 import {
   BadRequestException,
   ForbiddenException,
@@ -826,7 +827,11 @@ export class ClientDataService {
       throw new BadRequestException('A device with this name already exists');
     }
 
-    const device = await this.prisma.device.create({
+    const device = await this.prisma.$transaction(async tx => {
+      await lockOrganization(tx, organizationId);
+      await this.assertDeviceLimit(organizationId, tx);
+      if (await tx.device.findFirst({ where: { organizationId, name } })) throw new BadRequestException('A device with this name already exists');
+      return tx.device.create({
       data: {
         organizationId,
         name,
@@ -842,6 +847,7 @@ export class ClientDataService {
         os: body.os?.trim() || 'Unknown',
       },
       include: { currentPlaylist: { select: { name: true } } },
+      });
     });
 
     return this.serializeDevice(device);
@@ -1440,7 +1446,9 @@ export class ClientDataService {
     // Atomic pair — prevents double-pair race, and re-checks the device limit so
     // two concurrent pairings cannot both slip past the allowance.
     const updateResult = await this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
       await this.assertDeviceLimit(organizationId, tx);
+      if (await tx.device.findFirst({ where: { organizationId, name, id: { not: device.id } } })) throw new BadRequestException('A device with this name already exists in your organization');
 
       return tx.device.updateMany({
         where: { id: device.id, isPaired: false },

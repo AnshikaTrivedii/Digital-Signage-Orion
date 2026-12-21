@@ -2,6 +2,7 @@ import { BadRequestException, Body, Controller, Get, Param, Patch, Post, Put, Re
 import type { Request } from 'express';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { PlatformSession } from '../auth/platform-session.decorator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { PlatformRolesGuard } from '../auth/platform-roles.guard';
 import { CurrentActor } from '../common/decorators/current-actor.decorator';
@@ -26,6 +27,7 @@ class CreatePlayerReleaseDto {
   notes?: string;
 }
 
+@PlatformSession()
 @Controller('platform/player-releases')
 @UseGuards(JwtAuthGuard, PlatformRolesGuard)
 export class PlayerReleaseController {

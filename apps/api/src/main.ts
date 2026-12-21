@@ -4,22 +4,15 @@ import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { resolve } from 'path';
 import { AppModule } from './app.module';
+import { configuredCorsOrigins, corsOriginAllowed } from './common/config/cors';
 import { getJwtSecret } from './common/config/jwt-secret';
-
-function configuredCorsOrigins(): string[] {
-  const configured = (process.env.CORS_ORIGINS ?? 'http://localhost:3000')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean);
-  return configured.length ? configured : ['http://localhost:3000'];
-}
 
 async function bootstrap() {
   getJwtSecret();
   const corsOrigins = configuredCorsOrigins();
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
   app.enableCors({
-    origin: true,
+    origin: (origin, callback) => callback(null, corsOriginAllowed(origin, corsOrigins)),
     credentials: false,
     allowedHeaders: ['Content-Type', 'Authorization', 'x-organization-id'],
   });
@@ -27,7 +20,9 @@ async function bootstrap() {
   app.useStaticAssets(resolve(uploadDirectory), {
     prefix: '/uploads/',
     setHeaders: (res) => {
-      res.setHeader('Access-Control-Allow-Origin', corsOrigins[0] ?? 'http://localhost:3000');
+      const origin = res.req.headers.origin;
+      if (origin && corsOrigins.includes(origin)) res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     },
   });

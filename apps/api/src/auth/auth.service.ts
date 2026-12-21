@@ -81,6 +81,12 @@ export class AuthService {
     return this.createSessionResponse(user.id);
   }
 
+  async platformLogin(dto: LoginDto) {
+    const result = await this.login(dto);
+    if (!result.user.platformRole) throw new UnauthorizedException('Invalid credentials');
+    return this.createSessionResponse(result.user.id!, true);
+  }
+
   async acceptInvitation(dto: AcceptInvitationDto) {
     const invitation = await this.prisma.invitation.findUnique({
       where: { token: dto.token },
@@ -119,14 +125,10 @@ export class AuthService {
       }));
 
     if (existingUser) {
-      await this.prisma.user.update({
-        where: { id: existingUser.id },
-        data: {
-          fullName: dto.fullName,
-          passwordHash,
-          status: UserStatus.ACTIVE,
-        },
-      });
+      if (existingUser.status !== UserStatus.ACTIVE || !(await bcrypt.compare(dto.password, existingUser.passwordHash))) {
+        throw new UnauthorizedException('Use the existing account password to accept this invitation');
+      }
+      if (existingUser.platformRole) throw new ForbiddenException('Staff accounts cannot accept customer invitations');
     }
 
     const membership = await this.prisma.organizationMembership.upsert({
@@ -216,10 +218,10 @@ export class AuthService {
   }
 
   async resolveActorFromToken(token: string, scope: { organizationId?: string; organizationSlug?: string }) {
-    let payload: { sub: string };
+    let payload: { sub: string; aud?: string };
 
     try {
-      payload = await this.jwtService.verifyAsync<{ sub: string }>(token, {
+      payload = await this.jwtService.verifyAsync<{ sub: string; aud?: string }>(token, {
         secret: getJwtSecret(),
       });
     } catch (error) {
@@ -232,6 +234,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid token');
     }
 
+    if (payload.aud && payload.aud !== 'orion-platform') throw new UnauthorizedException('Invalid token audience');
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
       include: {
@@ -259,11 +262,15 @@ export class AuthService {
       platformRole: user.platformRole,
     };
 
+    if (payload.aud === 'orion-platform') {
+      if (!user.platformRole) throw new UnauthorizedException('Staff access removed');
+      actor.authScope = 'platform';
+      return actor;
+    }
+
     const canImpersonateOrganization =
       user.platformRole === PlatformRole.SUPER_ADMIN ||
-      user.platformRole === PlatformRole.PLATFORM_ADMIN ||
-      user.platformRole === PlatformRole.SALES ||
-      user.platformRole === PlatformRole.SUPPORT;
+      user.platformRole === PlatformRole.PLATFORM_ADMIN;
 
     const orgMembership = user.memberships.find((membership) => {
       if (scope.organizationId) {
@@ -334,9 +341,9 @@ export class AuthService {
     return randomBytes(24).toString('hex');
   }
 
-  private async createSessionResponse(userId: string) {
+  private async createSessionResponse(userId: string, platform = false) {
     const accessToken = await this.jwtService.signAsync(
-      { sub: userId },
+      { sub: userId, ...(platform ? { aud: 'orion-platform' } : {}) },
       {
         secret: getJwtSecret(),
         expiresIn: '12h',

@@ -6,7 +6,11 @@ type CounterName =
   | 'PopLogsEnqueued'
   | 'PopLogsDuplicates'
   | 'PopLogsInvalid'
-  | 'MediaDownloadFailures';
+  | 'MediaDownloadFailures'
+  | 'BillingWebhookFailure'
+  | 'BillingWebhookInvalid'
+  | 'BillingWebhookProcessed'
+  | 'BillingReconciliationSuccess';
 
 @Injectable()
 export class MetricsService implements OnModuleInit, OnModuleDestroy {

@@ -285,6 +285,14 @@ export class OrionEnvironmentStack extends Stack {
       `https://${dashboardBranch}.${webApp.attrDefaultDomain}`,
     ];
     if (rootDomain) dashboardOrigins.push(`https://${rootDomain}`, `https://www.${rootDomain}`);
+    const staffOrigins = (process.env.PLATFORM_FRONTEND_ORIGINS || `https://staff.${rootDomain}`)
+      .split(',').map(origin => origin.trim()).filter(Boolean);
+    for (const origin of staffOrigins) {
+      const url = new URL(origin);
+      if (url.protocol !== 'https:' || url.origin !== origin) throw new Error('PLATFORM_FRONTEND_ORIGINS must contain exact HTTPS origins');
+    }
+    dashboardOrigins.push(...staffOrigins);
+
     mediaBucket.addCorsRule({
       allowedOrigins: dashboardOrigins,
       allowedMethods: [s3.HttpMethods.PUT],
@@ -762,6 +770,7 @@ export class OrionEnvironmentStack extends Stack {
         ],
         [
           new cloudwatch.GraphWidget({ title: 'Media download failures', left: [orionMetric('MediaDownloadFailures')] }),
+          new cloudwatch.GraphWidget({ title: 'Billing processing', left: [orionMetric('BillingWebhookProcessed'), orionMetric('BillingWebhookFailure'), orionMetric('BillingWebhookInvalid'), orionMetric('BillingReconciliationSuccess')] }),
           new cloudwatch.GraphWidget({ title: 'DLQ', left: [props.deadLetterQueue.metricApproximateNumberOfMessagesVisible()] }),
         ],
         [
