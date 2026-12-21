@@ -221,6 +221,140 @@ test("API authorization, tenant isolation, billing and webhook workflows", async
       assert.equal(me.activeOrganization, undefined);
     },
   );
+  await t.test(
+    "fleet monitoring is staff-only, spans tenants and redacts device credentials",
+    async () => {
+      const prefix = `fleet-monitor-${suffix}-`;
+      const recent = new Date();
+      const stale = new Date(Date.now() - 4 * 60 * 1000);
+      try {
+        await prisma.device.createMany({
+          data: [
+            {
+              name: prefix + "A-online",
+              organizationId: orgA.id,
+              isPaired: true,
+              status: "ONLINE",
+              lastSeenAt: recent,
+              playerVersion: "1.8.0",
+              deviceToken: "fixture-private-device-token-" + suffix,
+            },
+            {
+              name: prefix + "B-stale",
+              organizationId: orgB.id,
+              isPaired: true,
+              status: "ONLINE",
+              lastSeenAt: stale,
+            },
+            {
+              name: prefix + "C-warning",
+              organizationId: orgB.id,
+              isPaired: true,
+              status: "WARNING",
+              lastSeenAt: recent,
+            },
+            {
+              name: prefix + "D-never",
+              organizationId: orgA.id,
+              isPaired: true,
+              status: "ONLINE",
+            },
+            {
+              name: prefix + "E-unpaired",
+              pairingSecret: "fixture-private-pairing-secret-" + suffix,
+            },
+          ],
+        });
+        const path = "/platform/devices?q=" + encodeURIComponent(prefix);
+        for (const role of Object.keys(tokens)) {
+          const fleet = await ok(path, "GET", tokens[role]);
+          assert.equal(fleet.total, 5);
+          assert.equal(fleet.items.length, 5);
+          assert.ok(
+            fleet.items.some((device) => device.organization?.id === orgA.id),
+          );
+          assert.ok(
+            fleet.items.some((device) => device.organization?.id === orgB.id),
+          );
+          assert.ok(fleet.summary.total >= 5);
+          assert.equal(
+            fleet.summary.total,
+            fleet.summary.online +
+              fleet.summary.offline +
+              fleet.summary.warning +
+              fleet.summary.unpaired,
+          );
+          for (const device of fleet.items) {
+            for (const key of [
+              "deviceToken",
+              "pairingSecret",
+              "pairingCode",
+              "lastScreenshotUrl",
+            ])
+              assert.equal(key in device, false);
+          }
+          assert.equal(
+            JSON.stringify(fleet).includes("fixture-private-"),
+            false,
+          );
+        }
+        await ok(path, "GET", undefined, undefined, 401);
+        await ok(path, "GET", legacy.CUSTOMER, undefined, 403);
+        const offline = await ok(
+          path + "&status=offline",
+          "GET",
+          tokens.SUPPORT,
+        );
+        assert.equal(offline.total, 2);
+        assert.ok(offline.items.every((device) => device.status === "offline"));
+        const tenant = await ok(
+          path + "&organizationId=" + orgB.id,
+          "GET",
+          tokens.SALES,
+        );
+        assert.equal(tenant.total, 2);
+        assert.ok(
+          tenant.items.every((device) => device.organization.id === orgB.id),
+        );
+        const unassigned = await ok(
+          path + "&organizationId=unassigned",
+          "GET",
+          tokens.SUPPORT,
+        );
+        assert.equal(unassigned.total, 1);
+        assert.equal(unassigned.items[0].status, "unpaired");
+        const online = await ok(path + "&status=online", "GET", tokens.SUPPORT);
+        assert.equal(online.total, 1);
+        const warning = await ok(
+          path + "&status=warning",
+          "GET",
+          tokens.SUPPORT,
+        );
+        assert.equal(warning.total, 1);
+        const first = await ok(path + "&pageSize=2", "GET", tokens.SUPPORT);
+        const second = await ok(
+          path + "&pageSize=2&page=2",
+          "GET",
+          tokens.SUPPORT,
+        );
+        assert.equal(first.total, 5);
+        assert.equal(first.items.length, 2);
+        assert.equal(second.items.length, 2);
+        assert.ok(
+          !first.items.some((device) =>
+            second.items.some((other) => other.id === device.id),
+          ),
+        );
+        for (const invalid of ["page=0", "pageSize=101", "status=invalid"])
+          await ok(path + "&" + invalid, "GET", tokens.SUPPORT, undefined, 400);
+        await ok("/platform/devices", "POST", tokens.SUPER_ADMIN, {}, 404);
+      } finally {
+        await prisma.device.deleteMany({
+          where: { name: { startsWith: prefix } },
+        });
+      }
+    },
+  );
   await t.test("all roles are enforced server-side", async () => {
     for (const role of Object.keys(tokens)) {
       await ok("/platform/organizations", "GET", tokens[role]);
@@ -467,7 +601,10 @@ test("API authorization, tenant isolation, billing and webhook workflows", async
         1,
       );
       await prisma.device.deleteMany({ where: { organizationId: org.id } });
-      const codes = [suffix.slice(0, 5).toUpperCase() + "A", suffix.slice(0, 5).toUpperCase() + "B"];
+      const codes = [
+        suffix.slice(0, 5).toUpperCase() + "A",
+        suffix.slice(0, 5).toUpperCase() + "B",
+      ];
       await prisma.device.createMany({
         data: codes.map((pairingCode) => ({
           name: `Unpaired ${pairingCode} ${suffix}`,
@@ -739,22 +876,103 @@ test("API authorization, tenant isolation, billing and webhook workflows", async
       );
     },
   );
-  await t.test("enrollment below existing usage rolls back all billing and allowance changes", async () => {
-    const org = await prisma.organization.create({data:{name:'Usage lock',slug:`usage-${suffix}`,status:'ACTIVE',deviceLimit:5}});
-    await prisma.device.createMany({data:[1,2,3].map(i=>({name:`Usage ${i}`,organizationId:org.id}))});
-    await ok('/platform/billing/subscriptions','POST',tokens.SUPER_ADMIN,{organizationId:org.id,planId:plan.id,status:'ACTIVE',reason:'Below usage'},400);
-    assert.equal(await prisma.organizationSubscription.count({where:{organizationId:org.id}}),0);
-    assert.equal((await prisma.organization.findUnique({where:{id:org.id}})).deviceLimit,5);
-  });
-  await t.test("a provider invoice cannot be reassigned to another tenant", async () => {
-    const org = await prisma.organization.create({data:{name:'Invoice isolation',slug:`invoice-${suffix}`,status:'ACTIVE'}});
-    const ref=`sub_collision_${suffix}`;
-    const sub=await ok('/platform/billing/subscriptions','POST',tokens.SUPER_ADMIN,{organizationId:org.id,planId:plan.id,status:'ACTIVE',mode:'TEST',providerAccountRef:'account_test',providerCustomerRef:'collision_customer',providerSubscriptionRef:ref,reason:'Collision test'},201);
-    process.env.ORION_BILLING_TEST_SNAPSHOTS=JSON.stringify({[`account_test:${ref}`]:{...snapshot(),subscriptionRef:ref,customerRef:'collision_customer'}});
-    assert.equal((await webhook(`invoice_collision_${suffix}`,{subscriptionRef:ref})).status,409);
-    assert.equal(await prisma.billingInvoice.count({where:{subscriptionId:sub.id}}),0);
-    assert.equal((await prisma.billingInvoice.findFirst({where:{providerInvoiceRef:`invoice_${suffix}`}})).subscriptionId,providerSub.id);
-  });
+  await t.test(
+    "enrollment below existing usage rolls back all billing and allowance changes",
+    async () => {
+      const org = await prisma.organization.create({
+        data: {
+          name: "Usage lock",
+          slug: `usage-${suffix}`,
+          status: "ACTIVE",
+          deviceLimit: 5,
+        },
+      });
+      await prisma.device.createMany({
+        data: [1, 2, 3].map((i) => ({
+          name: `Usage ${i}`,
+          organizationId: org.id,
+        })),
+      });
+      await ok(
+        "/platform/billing/subscriptions",
+        "POST",
+        tokens.SUPER_ADMIN,
+        {
+          organizationId: org.id,
+          planId: plan.id,
+          status: "ACTIVE",
+          reason: "Below usage",
+        },
+        400,
+      );
+      assert.equal(
+        await prisma.organizationSubscription.count({
+          where: { organizationId: org.id },
+        }),
+        0,
+      );
+      assert.equal(
+        (await prisma.organization.findUnique({ where: { id: org.id } }))
+          .deviceLimit,
+        5,
+      );
+    },
+  );
+  await t.test(
+    "a provider invoice cannot be reassigned to another tenant",
+    async () => {
+      const org = await prisma.organization.create({
+        data: {
+          name: "Invoice isolation",
+          slug: `invoice-${suffix}`,
+          status: "ACTIVE",
+        },
+      });
+      const ref = `sub_collision_${suffix}`;
+      const sub = await ok(
+        "/platform/billing/subscriptions",
+        "POST",
+        tokens.SUPER_ADMIN,
+        {
+          organizationId: org.id,
+          planId: plan.id,
+          status: "ACTIVE",
+          mode: "TEST",
+          providerAccountRef: "account_test",
+          providerCustomerRef: "collision_customer",
+          providerSubscriptionRef: ref,
+          reason: "Collision test",
+        },
+        201,
+      );
+      process.env.ORION_BILLING_TEST_SNAPSHOTS = JSON.stringify({
+        [`account_test:${ref}`]: {
+          ...snapshot(),
+          subscriptionRef: ref,
+          customerRef: "collision_customer",
+        },
+      });
+      assert.equal(
+        (await webhook(`invoice_collision_${suffix}`, { subscriptionRef: ref }))
+          .status,
+        409,
+      );
+      assert.equal(
+        await prisma.billingInvoice.count({
+          where: { subscriptionId: sub.id },
+        }),
+        0,
+      );
+      assert.equal(
+        (
+          await prisma.billingInvoice.findFirst({
+            where: { providerInvoiceRef: `invoice_${suffix}` },
+          })
+        ).subscriptionId,
+        providerSub.id,
+      );
+    },
+  );
   await t.test(
     "test provider is disabled in production even if enabled by configuration",
     async () => {
