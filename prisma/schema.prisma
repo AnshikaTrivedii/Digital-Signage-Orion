@@ -249,17 +249,22 @@ model User {
 }
 
 model Organization {
-  id                  String                   @id @default(cuid())
+  subscriptions       OrganizationSubscription[]
+  billingInvoices     BillingInvoice[]
+  billingPayments     BillingPayment[]
+  id                  String                     @id @default(cuid())
   name                String
-  slug                String                   @unique
-  status              OrganizationStatus       @default(DRAFT)
+  slug                String                     @unique
+  status              OrganizationStatus         @default(DRAFT)
   primaryContactName  String?
   primaryContactEmail String?
   salesNotes          String?
   /// IANA zone used to interpret and render schedule wall-clock times.
-  timezone            String                   @default("Asia/Kolkata")
+  timezone            String                     @default("Asia/Kolkata")
   /// Max devices this organization may have. Null means unlimited.
   deviceLimit         Int?
+  /// Max bytes of uploaded CMS media. Null means unlimited.
+  storageLimitBytes   BigInt?
   memberships         OrganizationMembership[]
   invitations         Invitation[]
   assets              Asset[]
@@ -271,8 +276,8 @@ model Organization {
   tickers             Ticker[]
   proofOfPlayLogs     ProofOfPlayLog[]
   auditLogs           AuditLog[]
-  createdAt           DateTime                 @default(now())
-  updatedAt           DateTime                 @updatedAt
+  createdAt           DateTime                   @default(now())
+  updatedAt           DateTime                   @updatedAt
 }
 
 model Playlist {
@@ -456,26 +461,26 @@ model Device {
   isPaired      Boolean @default(false)
 
   // Enterprise device identity
-  playerVersion  String    @default("")
-  playerVersionCode Int    @default(0)
-  deviceOwner Boolean      @default(false)
-  silentUpdateCapable Boolean @default(false)
-  androidVersion String    @default("")
-  lastSeenAt     DateTime?
-  macAddress     String    @default("")
-  deviceModel    String    @default("")
-  manufacturer   String    @default("")
-  orientation    String    @default("LANDSCAPE")
+  playerVersion             String    @default("")
+  playerVersionCode         Int       @default(0)
+  deviceOwner               Boolean   @default(false)
+  silentUpdateCapable       Boolean   @default(false)
+  androidVersion            String    @default("")
+  lastSeenAt                DateTime?
+  macAddress                String    @default("")
+  deviceModel               String    @default("")
+  manufacturer              String    @default("")
+  orientation               String    @default("LANDSCAPE")
   /// When true, the player stretches playlist assets to fill the full display.
-  stretchToFit   Boolean   @default(false)
+  stretchToFit              Boolean   @default(false)
   /// Device-level default durations (seconds), used only when the playlist slot
   /// leaves durationSeconds NULL. A playlist override always wins.
-  defaultImageDuration       Int       @default(10)
-  defaultVideoDuration       Int       @default(10)
-  defaultDocumentDuration    Int       @default(20)
-  defaultUrlDuration         Int       @default(20)
-  playbackSettingsUpdatedAt  DateTime?
-  timezone       String    @default("UTC")
+  defaultImageDuration      Int       @default(10)
+  defaultVideoDuration      Int       @default(10)
+  defaultDocumentDuration   Int       @default(20)
+  defaultUrlDuration        Int       @default(20)
+  playbackSettingsUpdatedAt DateTime?
+  timezone                  String    @default("UTC")
 
   // Health telemetry
   storageTotalBytes     BigInt    @default(0)
@@ -534,10 +539,10 @@ model Device {
   allowDeviceLocationUpdates Boolean               @default(false)
 
   /// Last GNSS report from the player. Telemetry only — not the dashboard marker.
-  lastGpsLatitude        Float?
-  lastGpsLongitude       Float?
-  lastGpsAccuracyMeters  Float?
-  lastGpsAt              DateTime?
+  lastGpsLatitude       Float?
+  lastGpsLongitude      Float?
+  lastGpsAccuracyMeters Float?
+  lastGpsAt             DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -560,39 +565,41 @@ model Device {
 }
 
 model PlayerRelease {
-  id String @id @default(cuid())
-  versionCode Int? @unique
-  versionName String?
-  apkKey String @unique
-  sizeBytes Int?
-  sha256 String?
+  id                String              @id @default(cuid())
+  versionCode       Int?                @unique
+  versionName       String?
+  apkKey            String              @unique
+  sizeBytes         Int?
+  sha256            String?
   signingCertSha256 String?
-  notes String @default("")
-  status PlayerReleaseStatus @default(DRAFT)
-  createdById String
-  createdAt DateTime @default(now())
-  verifiedAt DateTime?
-  activatedAt DateTime?
-  updatedAt DateTime @updatedAt
+  notes             String              @default("")
+  status            PlayerReleaseStatus @default(DRAFT)
+  createdById       String
+  createdAt         DateTime            @default(now())
+  verifiedAt        DateTime?
+  activatedAt       DateTime?
+  updatedAt         DateTime            @updatedAt
 
-  createdBy User @relation("PlayerReleaseCreator", fields: [createdById], references: [id])
+  createdBy     User              @relation("PlayerReleaseCreator", fields: [createdById], references: [id])
   deviceUpdates DeviceAppUpdate[]
+
   @@index([status, versionCode])
 }
 
 model DeviceAppUpdate {
-  id String @id @default(cuid())
-  deviceId String
-  releaseId String
-  state DeviceAppUpdateState @default(AVAILABLE)
-  progress Int @default(0)
-  error String?
-  retryCount Int @default(0)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id         String               @id @default(cuid())
+  deviceId   String
+  releaseId  String
+  state      DeviceAppUpdateState @default(AVAILABLE)
+  progress   Int                  @default(0)
+  error      String?
+  retryCount Int                  @default(0)
+  createdAt  DateTime             @default(now())
+  updatedAt  DateTime             @updatedAt
 
-  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  device  Device        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
   release PlayerRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+
   @@unique([deviceId, releaseId])
   @@index([releaseId, state])
 }
@@ -809,6 +816,16 @@ model Asset {
   @@index([organizationId, createdAt])
   @@index([organizationId, type])
   @@index([organizationId, folderId])
+  @@index([organizationId, status, createdAt])
+}
+
+/// Remembers recently removed keys until their upload URL can no longer recreate them.
+model AssetStorageCleanup {
+  key         String   @id
+  deleteAfter DateTime
+  createdAt   DateTime @default(now())
+
+  @@index([deleteAfter])
 }
 
 model DeviceCachedAsset {
@@ -865,4 +882,167 @@ model DeviceSystemLog {
 
   @@index([deviceId, createdAt])
   @@index([deviceId, category])
+}
+
+// Billing is additive; existing organizations are not automatically enrolled.
+enum BillingInterval {
+  MANUAL
+  MONTH
+  YEAR
+}
+
+enum BillingMode {
+  MANUAL
+  TEST
+  LIVE
+}
+
+enum SubscriptionState {
+  INCOMPLETE
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  UNPAID
+  CANCELED
+}
+
+enum InvoiceState {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+  UNCOLLECTIBLE
+}
+
+enum PaymentState {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+}
+
+enum WebhookState {
+  RECEIVED
+  PROCESSED
+  FAILED
+}
+
+model BillingPlan {
+  id            String                     @id @default(cuid())
+  code          String
+  version       Int
+  name          String
+  currency      String
+  amountMinor   Int
+  interval      BillingInterval
+  deviceLimit   Int?
+  features      Json                       @default("{}")
+  createdAt     DateTime                   @default(now())
+  subscriptions OrganizationSubscription[]
+
+  @@unique([code, version])
+}
+
+model OrganizationSubscription {
+  id                      String            @id @default(cuid())
+  organizationId          String
+  planId                  String
+  current                 Boolean           @default(true)
+  status                  SubscriptionState
+  mode                    BillingMode       @default(MANUAL)
+  provider                String            @default("manual")
+  providerAccountRef      String            @default("default")
+  providerCustomerRef     String?
+  providerSubscriptionRef String?
+  deviceLimit             Int?
+  features                Json              @default("{}")
+  currentPeriodStart      DateTime?
+  currentPeriodEnd        DateTime?
+  cancelAtPeriodEnd       Boolean           @default(false)
+  lastReconciledAt        DateTime?
+  createdAt               DateTime          @default(now())
+  updatedAt               DateTime          @updatedAt
+  organization            Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  plan                    BillingPlan       @relation(fields: [planId], references: [id], onDelete: Restrict)
+  invoices                BillingInvoice[]
+
+  @@unique([provider, providerAccountRef, mode, providerSubscriptionRef])
+  @@index([organizationId, current])
+}
+
+model BillingInvoice {
+  id                 String                   @id @default(cuid())
+  organizationId     String
+  subscriptionId     String
+  provider           String
+  providerAccountRef String
+  mode               BillingMode
+  providerInvoiceRef String
+  status             InvoiceState
+  currency           String
+  amountDueMinor     Int
+  amountPaidMinor    Int
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+  organization       Organization             @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  subscription       OrganizationSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Restrict)
+  payments           BillingPayment[]
+
+  @@unique([provider, providerAccountRef, mode, providerInvoiceRef])
+  @@index([organizationId, createdAt])
+}
+
+model BillingPayment {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  invoiceId          String
+  provider           String
+  providerAccountRef String
+  mode               BillingMode
+  providerPaymentRef String
+  status             PaymentState
+  amountMinor        Int
+  currency           String
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  organization       Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  invoice            BillingInvoice @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+
+  @@unique([provider, providerAccountRef, mode, providerPaymentRef])
+  @@index([organizationId, createdAt])
+}
+
+model BillingWebhookEvent {
+  id                      String       @id @default(cuid())
+  provider                String
+  providerAccountRef      String
+  mode                    BillingMode
+  providerEventRef        String
+  providerSubscriptionRef String
+  payloadHash             String
+  status                  WebhookState @default(RECEIVED)
+  attempts                Int          @default(0)
+  lastError               String?
+  receivedAt              DateTime     @default(now())
+  processedAt             DateTime?
+
+  @@unique([provider, providerAccountRef, mode, providerEventRef])
+  @@index([status, receivedAt])
+}
+
+/// Public “Book a Demo” enquiries from the Spectra marketing landing page.
+model DemoEnquiry {
+  id              String   @id @default(cuid())
+  fullName        String
+  companyName     String
+  businessEmail   String
+  phoneNumber     String
+  numberOfScreens String
+  message         String
+  sourceIp        String?
+  userAgent       String?
+  createdAt       DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([businessEmail])
 }

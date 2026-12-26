@@ -4,8 +4,11 @@ import "./globals.css";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-    title: "Spectra",
-    description: "Enterprise Digital Signage System",
+    title: {
+        default: "Spectra",
+        template: "%s | Spectra",
+    },
+    description: "Enterprise Digital Signage System powered by Orion LED",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

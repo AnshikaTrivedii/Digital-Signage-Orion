@@ -12,6 +12,10 @@ services:
         value: production
       - key: ORION_ENV
         value: development
+      # Required because the Docker image runs with NODE_ENV=production.
+      # Comma-separated exact HTTPS frontend origins, with no paths or trailing slashes.
+      - key: CORS_ORIGINS
+        value: https://orion-cms.netlify.app,https://heartfelt-zabaione-e61fd5.netlify.app
       # The shared Docker image skips startup migrations for AWS production,
       # where CodeBuild runs them. Render development runs them at startup.
       - key: SKIP_STARTUP_MIGRATE
@@ -19,7 +23,7 @@ services:
       # Development signing certificate only. AWS production receives its own
       # certificate fingerprint through CloudFormation.
       - key: PLAYER_RELEASE_CERT_SHA256
-        value: 64FF678EAB720112DBD20FDF13487B8F63BD1EF7485EBC0DD90799EFE074239D
+        value: 9EA31E04FFA147A032476E8F72C5C939E5C89D585C0A8A0028FEA82D10055D75
       - key: DATABASE_URL
         sync: false
       # Supabase → Settings → Database → Connection string → URI (direct, NOT pooler)

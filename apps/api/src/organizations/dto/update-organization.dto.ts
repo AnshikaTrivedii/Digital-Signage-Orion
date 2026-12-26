@@ -1,4 +1,4 @@
-import { IsEmail, IsInt, IsNotEmpty, IsOptional, IsString, Min } from 'class-validator';
+import { IsEmail, IsInt, IsNotEmpty, IsOptional, IsString, Matches, Min } from 'class-validator';
 
 export class UpdateOrganizationDto {
   @IsOptional()
@@ -12,7 +12,7 @@ export class UpdateOrganizationDto {
 
   @IsOptional()
   @IsEmail()
-  primaryContactEmail?: string;
+  primaryContactEmail?: string | null;
 
   @IsOptional()
   @IsString()
@@ -23,4 +23,10 @@ export class UpdateOrganizationDto {
   @IsInt()
   @Min(1)
   deviceLimit?: number | null;
+
+  /** Decimal byte count. Send null to remove the limit. */
+  @IsOptional()
+  @IsString()
+  @Matches(/^[1-9]\d{0,18}$/)
+  storageLimitBytes?: string | null;
 }

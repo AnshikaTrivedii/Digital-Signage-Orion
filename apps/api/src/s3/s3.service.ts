@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import {
+  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -9,7 +10,8 @@ import {
 import { getSignedUrl as getS3SignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getSignedUrl as getCloudFrontSignedUrl } from '@aws-sdk/cloudfront-signer';
 import { createReadStream, createWriteStream, readFileSync } from 'fs';
-import { copyFile, mkdir, stat, unlink, writeFile } from 'fs/promises';
+import { copyFile, link, mkdir, stat, unlink, writeFile } from 'fs/promises';
+import { randomUUID } from 'crypto';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
 import { dirname, join, resolve } from 'path';
@@ -131,20 +133,45 @@ export class S3Service {
     return join(this.uploadDir, key);
   }
 
-  async saveLocalFile(key: string, data: Buffer): Promise<void> {
+  async saveLocalFile(key: string, data: Buffer, createOnly = false): Promise<void> {
     const filePath = this.localPath(key);
     await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, data);
+    if (!createOnly) {
+      await writeFile(filePath, data);
+      return;
+    }
+    // Publish a complete file in one create-only operation. HEAD never sees partial bytes.
+    const temporaryPath = `${filePath}.${randomUUID()}.upload`;
+    try {
+      await writeFile(temporaryPath, data, { flag: 'wx' });
+      await link(temporaryPath, filePath);
+    } finally {
+      await unlink(temporaryPath).catch(() => undefined);
+    }
   }
 
   /** Generate a presigned PUT URL for uploading */
-  async generateUploadUrl(key: string, contentType: string, expiresIn = 900): Promise<string> {
+  async generateUploadUrl(key: string, contentType: string, expiresIn = 900, createOnly = false): Promise<string> {
     const command = new PutObjectCommand({
       Bucket: this.bucket,
       Key: key,
       ContentType: contentType,
+      ...(createOnly ? { IfNoneMatch: '*' } : {}),
     });
     return getS3SignedUrl(this.client, command, { expiresIn });
+  }
+
+  get stageAssetUploads(): boolean {
+    // Custom S3 endpoints do not all enforce conditional PUTs.
+    return !this.useLocalStorage && Boolean(process.env.S3_ENDPOINT);
+  }
+
+  async copyObject(source: string, destination: string): Promise<void> {
+    await this.client.send(new CopyObjectCommand({
+      Bucket: this.bucket,
+      CopySource: `${this.bucket}/${source.split('/').map(encodeURIComponent).join('/')}`,
+      Key: destination,
+    }));
   }
 
   /** Generate a signed GET URL for downloading/previewing (CloudFront in AWS, S3 presign otherwise). */

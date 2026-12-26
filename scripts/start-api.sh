@@ -19,8 +19,13 @@ if [[ "${DIRECT_URL}" == *"pooler.supabase.com:6543/"* ]]; then
   exit 1
 fi
 
-# AWS production runs migrations in CodeBuild before instance refresh.
-if [[ "${SKIP_STARTUP_MIGRATE:-}" != "true" ]]; then
+# Let an explicit service setting take precedence. On Render, do not inherit
+# the shared image's AWS default, even when the service was created manually.
+skip_startup_migrate="${SKIP_STARTUP_MIGRATE:-}"
+if [[ -z "$skip_startup_migrate" && "${RENDER:-}" != "true" ]]; then
+  skip_startup_migrate="${ORION_IMAGE_SKIP_STARTUP_MIGRATE:-false}"
+fi
+if [[ "$skip_startup_migrate" != "true" ]]; then
   MIGRATE_DATABASE_URL="${DIRECT_URL:-${DATABASE_URL:-}}"
 
   run_migrate_deploy() {

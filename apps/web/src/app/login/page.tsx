@@ -149,9 +149,6 @@ export default function LoginPage() {
             </a>
 
             <section className={styles.hero} aria-label="Spectra digital signage" data-testid="login-hero">
-                <div className={styles.heroBrand}>
-                    <OrionLogo height={120} priority transparent className={styles.brandMark} />
-                </div>
                 <div className={styles.wallStage}>
                     <SignageHero />
                 </div>

@@ -17,6 +17,7 @@ import { API_BASE, ApiError, apiRequest } from "@/lib/api";
 import { AUTH_TOKEN_STORAGE_KEY } from "@/lib/auth-storage";
 import { ASSET_UPLOAD_ACCEPT, resolveFileMimeType, SUPPORTED_UPLOAD_LABEL } from "@/lib/asset-media";
 import { AssetPreview, AssetTypeIcon } from "@/components/assets/AssetPreview";
+import { formatStorageBytes, type StorageQuota } from "@/lib/storage-quota";
 
 interface Asset {
     id: string;
@@ -133,8 +134,13 @@ function typeMeta(type: string) {
 }
 
 const inputStyle: React.CSSProperties = {
-    width: "100%", padding: "10px 14px", borderRadius: 10, background: "hsl(var(--bg-base) / 0.8)",
+    width: "100%", padding: "10px 14px", borderRadius: 10, background: "hsl(var(--bg-surface-elevated))",
     border: "1px solid hsl(var(--border-subtle))", color: "hsl(var(--text-primary))", fontSize: "0.9rem", outline: "none",
+};
+
+const modalPanelStyle: React.CSSProperties = {
+    background: "hsl(var(--bg-surface))",
+    color: "hsl(var(--text-primary))",
 };
 
 // ---------------------------------------------------------------------------
@@ -185,7 +191,7 @@ function FolderPickerDialog({
             style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.78)", backdropFilter: "blur(12px)", zIndex: 120, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
             onClick={onCancel}>
             <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                className="glass-panel" style={{ width: "100%", maxWidth: 520, padding: 28 }} onClick={(e) => e.stopPropagation()}>
+                className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 520, padding: 28 }} onClick={(e) => e.stopPropagation()}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
                     <h2 style={{ fontSize: "1.25rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 10 }}>
                         <FolderInput size={22} style={{ color: "hsl(var(--accent-primary))" }} /> {title}
@@ -205,7 +211,7 @@ function FolderPickerDialog({
                     ))}
                 </div>
 
-                <div style={{ minHeight: 180, maxHeight: 280, overflowY: "auto", background: "hsl(var(--bg-base) / 0.4)", borderRadius: 12, padding: 12, marginBottom: 20 }}>
+                <div style={{ minHeight: 180, maxHeight: 280, overflowY: "auto", background: "hsl(var(--bg-surface-elevated))", borderRadius: 12, padding: 12, marginBottom: 20 }}>
                     {isLoading ? (
                         <div style={{ display: "flex", justifyContent: "center", padding: 40 }}><Loader2 size={24} className="animate-spin-slow" style={{ color: "hsl(var(--accent-primary))" }} /></div>
                     ) : visibleFolders.length === 0 ? (
@@ -258,6 +264,8 @@ export default function AssetsPage() {
     const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null);
     const [isUploading, setIsUploading] = useState(false);
     const [uploadProgress, setUploadProgress] = useState(0);
+    const [quotaResult, setQuotaResult] = useState<{ organizationId: string; quota: StorageQuota } | null>(null);
+    const quotaRequestRef = useRef(0);
     const [editingTags, setEditingTags] = useState<string | null>(null);
     const [tagInput, setTagInput] = useState("");
     const [isNewFolderOpen, setIsNewFolderOpen] = useState(false);
@@ -271,8 +279,25 @@ export default function AssetsPage() {
     const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const orgId = activeOrganizationId;
+    const storageQuota = quotaResult?.organizationId === orgId ? quotaResult.quota : null;
+    const storagePercent = storageQuota?.limitBytes
+        ? Math.min(100, Number(BigInt(storageQuota.usedBytes) * BigInt(100) / BigInt(storageQuota.limitBytes)))
+        : 0;
     const isSearching = Boolean(search.trim());
     const activeFilter = FILTER_TABS.find(t => t.id === activeTab) ?? FILTER_TABS[0];
+
+    const fetchStorageQuota = useCallback(async () => {
+        if (!orgId) return;
+        const requestId = ++quotaRequestRef.current;
+        try {
+            const quota = await apiRequest<StorageQuota>(`/api/organizations/${orgId}/assets/quota`);
+            if (requestId === quotaRequestRef.current) setQuotaResult({ organizationId: orgId, quota });
+        } catch {
+            if (requestId === quotaRequestRef.current) setQuotaResult(null);
+        }
+    }, [orgId]);
+
+    useEffect(() => { void fetchStorageQuota(); }, [fetchStorageQuota]);
 
     // Initialise folder from URL (?folder=...) on first mount.
     useEffect(() => {
@@ -362,6 +387,7 @@ export default function AssetsPage() {
             await apiRequest(`/api/organizations/${orgId}/assets/${id}`, { method: "DELETE" });
             setAssets(prev => prev.filter(a => a.id !== id));
             if (selectedAsset?.id === id) setSelectedAsset(null);
+            void fetchStorageQuota();
             toast.success("Asset deleted successfully");
         } catch {
             toast.error("Failed to delete asset");
@@ -395,14 +421,21 @@ export default function AssetsPage() {
 
         let successCount = 0;
         let failCount = 0;
+        let firstError: string | null = null;
 
         for (let i = 0; i < files.length; i++) {
             const file = files[i];
             setUploadProgress(Math.round(((i) / files.length) * 100));
 
+            let pendingAssetId: string | null = null;
             try {
                 const mimeType = resolveFileMimeType(file);
-                const { asset, uploadUrl } = await apiRequest<{ asset: Asset; uploadUrl: string }>(
+                const { asset, uploadUrl, uploadMode, uploadHeaders } = await apiRequest<{
+                    asset: Asset;
+                    uploadUrl: string;
+                    uploadMode?: "local" | "s3";
+                    uploadHeaders?: Record<string, string>;
+                }>(
                     `/api/organizations/${orgId}/assets/upload-url`,
                     {
                         method: "POST",
@@ -414,14 +447,20 @@ export default function AssetsPage() {
                         }),
                     }
                 );
+                pendingAssetId = asset.id;
 
                 await new Promise<void>((resolve, reject) => {
                     const xhr = new XMLHttpRequest();
                     xhr.open("PUT", uploadUrl, true);
                     xhr.setRequestHeader("Content-Type", mimeType);
-                    if (uploadUrl.startsWith(API_BASE)) {
+                    for (const [name, value] of Object.entries(uploadHeaders ?? {})) {
+                        xhr.setRequestHeader(name, value);
+                    }
+                    const local = uploadMode === "local" || (!uploadMode && new URL(uploadUrl).origin === new URL(API_BASE).origin);
+                    if (local) {
                         const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
                         if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+                        xhr.setRequestHeader("x-organization-id", orgId);
                     }
 
                     xhr.upload.onprogress = (e) => {
@@ -447,6 +486,7 @@ export default function AssetsPage() {
                     `/api/organizations/${orgId}/assets/${asset.id}/confirm`,
                     { method: "PATCH" }
                 );
+                pendingAssetId = null;
 
                 if (!isSearching && (confirmedAsset.folderId ?? null) === currentFolderId) {
                     setAssets(prev => [confirmedAsset, ...prev]);
@@ -454,6 +494,14 @@ export default function AssetsPage() {
                 successCount++;
             } catch (error) {
                 console.error(`Failed to upload ${file.name}:`, error);
+                if (pendingAssetId) {
+                    try {
+                        await apiRequest(`/api/organizations/${orgId}/assets/${pendingAssetId}/upload`, { method: "DELETE" });
+                    } catch {
+                        // Expiry cleanup will release an upload if abort fails.
+                    }
+                }
+                if (!firstError) firstError = `${file.name}: ${error instanceof Error ? error.message : "Upload failed"}`;
                 failCount++;
             }
         }
@@ -462,7 +510,8 @@ export default function AssetsPage() {
         setUploadProgress(100);
 
         if (successCount > 0) toast.success(`${successCount} asset(s) uploaded successfully`);
-        if (failCount > 0) toast.error(`${failCount} upload(s) failed`);
+        if (failCount > 0) toast.error(firstError ?? `${failCount} upload(s) failed`);
+        void fetchStorageQuota();
     };
 
     const handleUpdateTags = async (assetId: string, tags: string[]) => {
@@ -663,6 +712,34 @@ export default function AssetsPage() {
                     </button>
                 </div>
             </div>
+
+            {storageQuota && (
+                <div className="glass-panel" style={{ padding: "14px 18px", marginBottom: 20 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div style={{ fontSize: "0.9rem", fontWeight: 600 }}>
+                            Media storage: {formatStorageBytes(storageQuota.usedBytes)} used
+                            {storageQuota.limitBytes === null ? " • Unlimited" : ` of ${formatStorageBytes(storageQuota.limitBytes)}`}
+                        </div>
+                        {storageQuota.remainingBytes !== null && (
+                            <span style={{ color: "hsl(var(--text-secondary))", fontSize: "0.8rem" }}>
+                                {formatStorageBytes(storageQuota.remainingBytes)} available
+                            </span>
+                        )}
+                    </div>
+                    {storageQuota.limitBytes !== null && (
+                        <div role="progressbar" aria-label="Media storage used" aria-valuemin={0} aria-valuemax={100}
+                            aria-valuenow={storagePercent}
+                            style={{ height: 6, borderRadius: 3, background: "hsl(var(--border-subtle) / 0.5)", overflow: "hidden", marginTop: 10 }}>
+                            <div style={{ width: `${storagePercent}%`, height: "100%", background: "hsl(var(--accent-primary))" }} />
+                        </div>
+                    )}
+                    {storageQuota.reservedBytes !== "0" && (
+                        <div style={{ color: "hsl(var(--text-muted))", fontSize: "0.75rem", marginTop: 7 }}>
+                            {formatStorageBytes(storageQuota.reservedBytes)} reserved for uploads in progress
+                        </div>
+                    )}
+                </div>
+            )}
 
             <div className="assets-toolbar">
                 <div className="assets-search">
@@ -935,14 +1012,14 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.74)", backdropFilter: "blur(12px)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => !isCreatingFolder && setIsNewFolderOpen(false)}>
                         <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 440, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 440, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
                                 <h2 style={{ fontSize: "1.4rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 12 }}>
                                     <FolderPlus style={{ color: "hsl(var(--accent-primary))" }} size={26} /> New Folder
                                 </h2>
                                 <button className="btn-icon-soft" onClick={() => setIsNewFolderOpen(false)} disabled={isCreatingFolder}><X size={22} /></button>
                             </div>
-                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-muted))", marginBottom: 12 }}>
+                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-secondary))", marginBottom: 12 }}>
                                 Creating inside: <strong style={{ color: "hsl(var(--text-primary))" }}>{currentFolderId === null ? "Root" : (breadcrumbs[breadcrumbs.length - 1]?.name ?? "current folder")}</strong>
                             </p>
                             <input
@@ -984,7 +1061,7 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.74)", backdropFilter: "blur(12px)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => !isCreatingUrl && setIsUrlModalOpen(false)}>
                         <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 28 }}>
                                 <h2 style={{ fontSize: "1.5rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 12 }}>
                                     <Globe style={{ color: "hsl(var(--accent-primary))" }} size={28} /> Add URL Asset
@@ -1027,14 +1104,14 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.74)", backdropFilter: "blur(12px)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => setIsUploadOpen(false)}>
                         <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 500, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 28 }}>
                                 <h2 style={{ fontSize: "1.5rem", fontWeight: 700, display: "flex", alignItems: "center", gap: 12 }}>
                                     <CloudUpload style={{ color: "hsl(var(--accent-primary))" }} size={28} /> Asset Ingestion
                                 </h2>
                                 <button className="btn-icon-soft" onClick={() => setIsUploadOpen(false)}><X size={24} /></button>
                             </div>
-                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-muted))", marginBottom: 16 }}>
+                            <p style={{ fontSize: "0.8rem", color: "hsl(var(--text-secondary))", marginBottom: 16 }}>
                                 Uploading into: <strong style={{ color: "hsl(var(--text-primary))" }}>{currentFolderId === null ? "Root" : (breadcrumbs[breadcrumbs.length - 1]?.name ?? "current folder")}</strong>
                             </p>
                             <div onDragEnter={handleDrag} onDragLeave={handleDrag} onDragOver={handleDrag} onDrop={handleDrop}
@@ -1042,14 +1119,17 @@ export default function AssetsPage() {
                                 style={{
                                     width: "100%", height: 220, border: "2px dashed", borderRadius: 16, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", cursor: "pointer",
                                     borderColor: dragActive ? "hsl(var(--accent-primary))" : "hsl(var(--border-strong) / 0.6)",
-                                    background: dragActive ? "hsl(var(--accent-primary) / 0.1)" : "hsl(var(--bg-base) / 0.4)"
+                                    background: dragActive
+                                        ? "color-mix(in srgb, hsl(var(--accent-primary)) 16%, hsl(var(--bg-surface)))"
+                                        : "hsl(var(--bg-surface))",
+                                    color: "hsl(var(--text-primary))"
                                 }}>
                                 <input ref={fileInputRef} type="file" multiple accept={ASSET_UPLOAD_ACCEPT} style={{ display: "none" }} onChange={e => handleFileUpload(e.target.files)} />
-                                <div style={{ width: 64, height: 64, borderRadius: "50%", background: "hsl(var(--bg-surface-elevated) / 0.8)", display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 16, color: "hsl(var(--accent-primary))" }}>
+                                <div style={{ width: 64, height: 64, borderRadius: "50%", background: "hsl(var(--bg-surface-elevated))", display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 16, color: "hsl(var(--accent-primary))", border: "1px solid hsl(var(--border-subtle))" }}>
                                     <UploadCloud size={32} />
                                 </div>
-                                <p style={{ fontWeight: 600, fontSize: "1.1rem" }}>{dragActive ? "Drop to sync" : "Drop media here"}</p>
-                                <p style={{ fontSize: "0.85rem", color: "hsl(var(--text-muted))", marginTop: 4 }}>or browse local file system</p>
+                                <p style={{ fontWeight: 600, fontSize: "1.1rem", color: "hsl(var(--text-primary))" }}>{dragActive ? "Drop to sync" : "Drop media here"}</p>
+                                <p style={{ fontSize: "0.85rem", color: "hsl(var(--text-secondary))", marginTop: 4 }}>or browse local file system</p>
                             </div>
                             <div style={{ marginTop: 24, padding: "12px 16px", background: "hsl(var(--status-info) / 0.1)", borderRadius: 10, display: "flex", gap: 12, alignItems: "flex-start" }}>
                                 <AlertCircle size={18} style={{ color: "hsl(var(--status-info))", flexShrink: 0, marginTop: 2 }} />
@@ -1071,7 +1151,7 @@ export default function AssetsPage() {
                         style={{ position: "fixed", inset: 0, background: "hsl(var(--overlay-base) / 0.82)", backdropFilter: "blur(20px)", zIndex: 110, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
                         onClick={() => setSelectedAsset(null)}>
                         <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
-                            className="glass-panel" style={{ width: "100%", maxWidth: 640, padding: 32 }} onClick={e => e.stopPropagation()}>
+                            className="glass-panel" style={{ ...modalPanelStyle, width: "100%", maxWidth: 640, padding: 32 }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
                                 <h2 style={{ fontSize: "1.25rem", fontWeight: 700 }}>Asset Inspector</h2>
                                 <button className="btn-icon-soft" onClick={() => setSelectedAsset(null)}><X size={24} /></button>
@@ -1331,9 +1411,9 @@ export default function AssetsPage() {
                     gap: 5px;
                     padding: 4px 9px;
                     border-radius: 999px;
-                    background: hsl(var(--overlay-base) / 0.72);
+                    background: hsl(var(--overlay-base) / 0.88);
                     border: 1px solid hsl(var(--asset-tone) / 0.4);
-                    color: hsl(var(--text-primary));
+                    color: #fff;
                     font-size: 0.66rem;
                     font-weight: 700;
                     letter-spacing: 0.03em;
@@ -1347,8 +1427,8 @@ export default function AssetsPage() {
                     z-index: 3;
                     padding: 3px 8px;
                     border-radius: 6px;
-                    background: hsl(var(--overlay-base) / 0.75);
-                    color: hsl(var(--surface-contrast));
+                    background: hsl(var(--overlay-base) / 0.82);
+                    color: #fff;
                     font-size: 0.7rem;
                     font-weight: 600;
                 }

@@ -15,7 +15,7 @@ import { DeviceCacheService } from '../device-cache/device-cache.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 /** Presence lease. Player writes lastSeenAt on heartbeat (~60s); 3x that window. */
-const OFFLINE_THRESHOLD_MS = 180 * 1000;
+export const OFFLINE_THRESHOLD_MS = 180 * 1000;
 
 type DevicePresence = {
   lastSeenAt?: Date | null;
@@ -68,9 +68,9 @@ export class DeviceManagementService {
     return device;
   }
 
-  resolveEffectiveStatus(device: DevicePresence): DeviceStatus {
+  resolveEffectiveStatus(device: DevicePresence, now = Date.now()): DeviceStatus {
     if (device.lastSeenAt) {
-      const stale = Date.now() - device.lastSeenAt.getTime() > OFFLINE_THRESHOLD_MS;
+      const stale = now - device.lastSeenAt.getTime() > OFFLINE_THRESHOLD_MS;
       if (stale) return DeviceStatus.OFFLINE;
     } else if (device.status === DeviceStatus.ONLINE || device.status === DeviceStatus.WARNING) {
       return DeviceStatus.OFFLINE;
