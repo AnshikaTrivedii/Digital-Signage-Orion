@@ -6,7 +6,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { FeatureAccessLevel, FeatureKey, InvitationScope, InvitationStatus, MembershipStatus, OrganizationRole, OrganizationStatus, UserStatus } from '@prisma/client';
+import { FeatureAccessLevel, FeatureKey, InvitationScope, InvitationStatus, MembershipStatus, OrganizationRole, OrganizationStatus, Prisma, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { AuditService } from '../audit/audit.service';
 import type { RequestActor } from '../common/interfaces/request-with-actor.interface';
@@ -20,6 +20,10 @@ import { InviteMemberDto } from './dto/invite-member.dto';
 import { UpdateMemberPermissionsDto } from './dto/update-member-permissions.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
+
+function serializeOrganization<T extends { storageLimitBytes: bigint | null }>(organization: T) {
+  return { ...organization, storageLimitBytes: organization.storageLimitBytes?.toString() ?? null };
+}
 
 @Injectable()
 export class OrganizationsService {
@@ -58,7 +62,7 @@ export class OrganizationsService {
       metadata: { slug: organization.slug, byRole: actor.platformRole, deviceLimit: organization.deviceLimit },
     });
 
-    return organization;
+    return serializeOrganization(organization);
   }
 
   async listOrganizations(actor: RequestActor) {
@@ -69,7 +73,7 @@ export class OrganizationsService {
           ? { id: actor.organization.id }
           : { id: '__none__' };
 
-    return this.prisma.organization.findMany({
+    const organizations = await this.prisma.organization.findMany({
       where,
       include: {
         memberships: {
@@ -88,6 +92,19 @@ export class OrganizationsService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    if (!organizations.length) return [];
+    const usage = await this.prisma.$queryRaw<Array<{ organizationId: string; usedBytes: bigint }>>`
+      SELECT "organizationId", COALESCE(SUM("fileSize"), 0)::bigint AS "usedBytes"
+      FROM "Asset"
+      WHERE "organizationId" IN (${Prisma.join(organizations.map(org => org.id))})
+        AND "status" = 'READY' AND "type" <> 'URL'
+      GROUP BY "organizationId"
+    `;
+    const usedByOrganization = new Map(usage.map(row => [row.organizationId, row.usedBytes.toString()]));
+    return organizations.map(organization => ({
+      ...serializeOrganization(organization),
+      storageUsedBytes: usedByOrganization.get(organization.id) ?? '0',
+    }));
   }
 
   async getOrganization(actor: RequestActor, organizationId: string) {
@@ -124,7 +141,7 @@ export class OrganizationsService {
       throw new NotFoundException('Organization not found');
     }
 
-    return { ...organization, invitations: organization.invitations.map(({ token: _token, ...invitation }) => invitation) };
+    return { ...serializeOrganization(organization), invitations: organization.invitations.map(({ token: _token, ...invitation }) => invitation) };
   }
 
   async activateOrganization(actor: RequestActor, organizationId: string, dto: ActivateOrganizationDto) {
@@ -148,7 +165,7 @@ export class OrganizationsService {
       metadata: { activationNote: dto.activationNote ?? null },
     });
 
-    return updated;
+    return serializeOrganization(updated);
   }
 
   async updateOrganization(actor: RequestActor, organizationId: string, dto: UpdateOrganizationDto) {
@@ -165,6 +182,7 @@ export class OrganizationsService {
       primaryContactEmail?: string | null;
       salesNotes?: string;
       deviceLimit?: number | null;
+      storageLimitBytes?: bigint | null;
     } = {};
 
     if (typeof dto.name === 'string') {
@@ -189,8 +207,16 @@ export class OrganizationsService {
       data.deviceLimit = nextLimit;
     }
 
+    if (dto.storageLimitBytes !== undefined) {
+      const nextLimit = dto.storageLimitBytes === null ? null : BigInt(dto.storageLimitBytes);
+      if (nextLimit !== null && nextLimit > 9_223_372_036_854_775_807n) {
+        throw new BadRequestException('Storage limit is too large');
+      }
+      data.storageLimitBytes = nextLimit;
+    }
+
     if (Object.keys(data).length === 0) {
-      return organization;
+      return serializeOrganization(organization);
     }
 
     const updated = await tx.organization.update({
@@ -210,10 +236,12 @@ export class OrganizationsService {
         fields: Object.keys(data),
         previousDeviceLimit: organization.deviceLimit,
         deviceLimit: updated.deviceLimit,
+        previousStorageLimitBytes: organization.storageLimitBytes?.toString() ?? null,
+        storageLimitBytes: updated.storageLimitBytes?.toString() ?? null,
       },
     } });
 
-    return updated;
+    return serializeOrganization(updated);
     });
   }
 

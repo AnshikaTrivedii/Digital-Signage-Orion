@@ -30,6 +30,23 @@ npm run build:worker
 npm run lint:web
 ```
 
+## Render API configuration
+
+The development API uses the Docker image in `render.yaml`, which runs with
+`NODE_ENV=production`. In the Render service's **Environment** settings, set
+`CORS_ORIGINS` to the comma-separated frontend origins that call this API, then
+choose **Save and deploy**. Each origin must use HTTPS and have no path or
+trailing slash, for example `https://dashboard.example.com,https://staff.example.com`.
+Use the frontend addresses, not the API's Render address. Include each required
+hostname explicitly; wildcards are not supported.
+
+`ORION_ENV=development` does not change this requirement. Missing `CORS_ORIGINS`
+stops startup; HTTP origins and origins with paths fail validation. The HTTP
+localhost values in `apps/api/.env.example` are for the local Node development
+server. The Blueprint includes the CMS and staff portal's Netlify origins;
+existing services not managed by that Blueprint must also have the variable set
+in their Environment settings.
+
 ## Structure
 
 ```text

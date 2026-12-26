@@ -12,6 +12,10 @@ services:
         value: production
       - key: ORION_ENV
         value: development
+      # Required because the Docker image runs with NODE_ENV=production.
+      # Comma-separated exact HTTPS frontend origins, with no paths or trailing slashes.
+      - key: CORS_ORIGINS
+        value: https://orion-cms.netlify.app,https://heartfelt-zabaione-e61fd5.netlify.app
       # The shared Docker image skips startup migrations for AWS production,
       # where CodeBuild runs them. Render development runs them at startup.
       - key: SKIP_STARTUP_MIGRATE

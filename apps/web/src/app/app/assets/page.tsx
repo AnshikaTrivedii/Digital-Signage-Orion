@@ -17,6 +17,7 @@ import { API_BASE, ApiError, apiRequest } from "@/lib/api";
 import { AUTH_TOKEN_STORAGE_KEY } from "@/lib/auth-storage";
 import { ASSET_UPLOAD_ACCEPT, resolveFileMimeType, SUPPORTED_UPLOAD_LABEL } from "@/lib/asset-media";
 import { AssetPreview, AssetTypeIcon } from "@/components/assets/AssetPreview";
+import { formatStorageBytes, type StorageQuota } from "@/lib/storage-quota";
 
 interface Asset {
     id: string;
@@ -263,6 +264,8 @@ export default function AssetsPage() {
     const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null);
     const [isUploading, setIsUploading] = useState(false);
     const [uploadProgress, setUploadProgress] = useState(0);
+    const [quotaResult, setQuotaResult] = useState<{ organizationId: string; quota: StorageQuota } | null>(null);
+    const quotaRequestRef = useRef(0);
     const [editingTags, setEditingTags] = useState<string | null>(null);
     const [tagInput, setTagInput] = useState("");
     const [isNewFolderOpen, setIsNewFolderOpen] = useState(false);
@@ -276,8 +279,25 @@ export default function AssetsPage() {
     const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const orgId = activeOrganizationId;
+    const storageQuota = quotaResult?.organizationId === orgId ? quotaResult.quota : null;
+    const storagePercent = storageQuota?.limitBytes
+        ? Math.min(100, Number(BigInt(storageQuota.usedBytes) * BigInt(100) / BigInt(storageQuota.limitBytes)))
+        : 0;
     const isSearching = Boolean(search.trim());
     const activeFilter = FILTER_TABS.find(t => t.id === activeTab) ?? FILTER_TABS[0];
+
+    const fetchStorageQuota = useCallback(async () => {
+        if (!orgId) return;
+        const requestId = ++quotaRequestRef.current;
+        try {
+            const quota = await apiRequest<StorageQuota>(`/api/organizations/${orgId}/assets/quota`);
+            if (requestId === quotaRequestRef.current) setQuotaResult({ organizationId: orgId, quota });
+        } catch {
+            if (requestId === quotaRequestRef.current) setQuotaResult(null);
+        }
+    }, [orgId]);
+
+    useEffect(() => { void fetchStorageQuota(); }, [fetchStorageQuota]);
 
     // Initialise folder from URL (?folder=...) on first mount.
     useEffect(() => {
@@ -367,6 +387,7 @@ export default function AssetsPage() {
             await apiRequest(`/api/organizations/${orgId}/assets/${id}`, { method: "DELETE" });
             setAssets(prev => prev.filter(a => a.id !== id));
             if (selectedAsset?.id === id) setSelectedAsset(null);
+            void fetchStorageQuota();
             toast.success("Asset deleted successfully");
         } catch {
             toast.error("Failed to delete asset");
@@ -400,14 +421,21 @@ export default function AssetsPage() {
 
         let successCount = 0;
         let failCount = 0;
+        let firstError: string | null = null;
 
         for (let i = 0; i < files.length; i++) {
             const file = files[i];
             setUploadProgress(Math.round(((i) / files.length) * 100));
 
+            let pendingAssetId: string | null = null;
             try {
                 const mimeType = resolveFileMimeType(file);
-                const { asset, uploadUrl } = await apiRequest<{ asset: Asset; uploadUrl: string }>(
+                const { asset, uploadUrl, uploadMode, uploadHeaders } = await apiRequest<{
+                    asset: Asset;
+                    uploadUrl: string;
+                    uploadMode?: "local" | "s3";
+                    uploadHeaders?: Record<string, string>;
+                }>(
                     `/api/organizations/${orgId}/assets/upload-url`,
                     {
                         method: "POST",
@@ -419,14 +447,20 @@ export default function AssetsPage() {
                         }),
                     }
                 );
+                pendingAssetId = asset.id;
 
                 await new Promise<void>((resolve, reject) => {
                     const xhr = new XMLHttpRequest();
                     xhr.open("PUT", uploadUrl, true);
                     xhr.setRequestHeader("Content-Type", mimeType);
-                    if (uploadUrl.startsWith(API_BASE)) {
+                    for (const [name, value] of Object.entries(uploadHeaders ?? {})) {
+                        xhr.setRequestHeader(name, value);
+                    }
+                    const local = uploadMode === "local" || (!uploadMode && new URL(uploadUrl).origin === new URL(API_BASE).origin);
+                    if (local) {
                         const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
                         if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+                        xhr.setRequestHeader("x-organization-id", orgId);
                     }
 
                     xhr.upload.onprogress = (e) => {
@@ -452,6 +486,7 @@ export default function AssetsPage() {
                     `/api/organizations/${orgId}/assets/${asset.id}/confirm`,
                     { method: "PATCH" }
                 );
+                pendingAssetId = null;
 
                 if (!isSearching && (confirmedAsset.folderId ?? null) === currentFolderId) {
                     setAssets(prev => [confirmedAsset, ...prev]);
@@ -459,6 +494,14 @@ export default function AssetsPage() {
                 successCount++;
             } catch (error) {
                 console.error(`Failed to upload ${file.name}:`, error);
+                if (pendingAssetId) {
+                    try {
+                        await apiRequest(`/api/organizations/${orgId}/assets/${pendingAssetId}/upload`, { method: "DELETE" });
+                    } catch {
+                        // Expiry cleanup will release an upload if abort fails.
+                    }
+                }
+                if (!firstError) firstError = `${file.name}: ${error instanceof Error ? error.message : "Upload failed"}`;
                 failCount++;
             }
         }
@@ -467,7 +510,8 @@ export default function AssetsPage() {
         setUploadProgress(100);
 
         if (successCount > 0) toast.success(`${successCount} asset(s) uploaded successfully`);
-        if (failCount > 0) toast.error(`${failCount} upload(s) failed`);
+        if (failCount > 0) toast.error(firstError ?? `${failCount} upload(s) failed`);
+        void fetchStorageQuota();
     };
 
     const handleUpdateTags = async (assetId: string, tags: string[]) => {
@@ -668,6 +712,34 @@ export default function AssetsPage() {
                     </button>
                 </div>
             </div>
+
+            {storageQuota && (
+                <div className="glass-panel" style={{ padding: "14px 18px", marginBottom: 20 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div style={{ fontSize: "0.9rem", fontWeight: 600 }}>
+                            Media storage: {formatStorageBytes(storageQuota.usedBytes)} used
+                            {storageQuota.limitBytes === null ? " • Unlimited" : ` of ${formatStorageBytes(storageQuota.limitBytes)}`}
+                        </div>
+                        {storageQuota.remainingBytes !== null && (
+                            <span style={{ color: "hsl(var(--text-secondary))", fontSize: "0.8rem" }}>
+                                {formatStorageBytes(storageQuota.remainingBytes)} available
+                            </span>
+                        )}
+                    </div>
+                    {storageQuota.limitBytes !== null && (
+                        <div role="progressbar" aria-label="Media storage used" aria-valuemin={0} aria-valuemax={100}
+                            aria-valuenow={storagePercent}
+                            style={{ height: 6, borderRadius: 3, background: "hsl(var(--border-subtle) / 0.5)", overflow: "hidden", marginTop: 10 }}>
+                            <div style={{ width: `${storagePercent}%`, height: "100%", background: "hsl(var(--accent-primary))" }} />
+                        </div>
+                    )}
+                    {storageQuota.reservedBytes !== "0" && (
+                        <div style={{ color: "hsl(var(--text-muted))", fontSize: "0.75rem", marginTop: 7 }}>
+                            {formatStorageBytes(storageQuota.reservedBytes)} reserved for uploads in progress
+                        </div>
+                    )}
+                </div>
+            )}
 
             <div className="assets-toolbar">
                 <div className="assets-search">

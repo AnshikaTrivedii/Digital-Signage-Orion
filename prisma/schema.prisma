@@ -263,6 +263,8 @@ model Organization {
   timezone            String                     @default("Asia/Kolkata")
   /// Max devices this organization may have. Null means unlimited.
   deviceLimit         Int?
+  /// Max bytes of uploaded CMS media. Null means unlimited.
+  storageLimitBytes   BigInt?
   memberships         OrganizationMembership[]
   invitations         Invitation[]
   assets              Asset[]
@@ -814,6 +816,16 @@ model Asset {
   @@index([organizationId, createdAt])
   @@index([organizationId, type])
   @@index([organizationId, folderId])
+  @@index([organizationId, status, createdAt])
+}
+
+/// Remembers recently removed keys until their upload URL can no longer recreate them.
+model AssetStorageCleanup {
+  key         String   @id
+  deleteAfter DateTime
+  createdAt   DateTime @default(now())
+
+  @@index([deleteAfter])
 }
 
 model DeviceCachedAsset {

@@ -1,15 +1,20 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
-import { AssetStatus, AssetType } from '@prisma/client';
+import { AssetStatus, AssetType, type Prisma } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import type { RequestActor } from '../common/interfaces/request-with-actor.interface';
 import { PrismaService } from '../prisma/prisma.service';
 import { S3Service } from '../s3/s3.service';
 import { PlaylistSyncService } from '../sync/playlist-sync.service';
+import { lockOrganization } from '../common/organization-lock';
 import { CreateFolderDto } from './dto/create-folder.dto';
 import { CreateUrlAssetDto } from './dto/create-url-asset.dto';
 import { RequestUploadDto } from './dto/request-upload.dto';
@@ -20,15 +25,51 @@ import {
   getPreviewKind,
   resolveUploadMedia,
 } from './asset-media.utils';
+import {
+  activeUploadCutoff,
+  getStorageTotals,
+  MAX_ASSET_BYTES,
+  storageQuotaResponse,
+  UPLOAD_RESERVATION_MAX_AGE_MS,
+  UPLOAD_URL_TTL_SECONDS,
+} from './storage-quota';
 
 @Injectable()
-export class AssetsService {
+export class AssetsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(AssetsService.name);
+  private cleanupTimer?: NodeJS.Timeout;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly s3: S3Service,
     private readonly auditService: AuditService,
     private readonly playlistSync: PlaylistSyncService,
   ) {}
+
+  onModuleInit() {
+    this.cleanupTimer = setInterval(() => {
+      void this.cleanupExpiredUploads().catch(error => this.logger.error('Storage cleanup failed', error));
+    }, 10 * 60 * 1000);
+    this.cleanupTimer.unref();
+    void this.cleanupExpiredUploads().catch(error => this.logger.error('Initial storage cleanup failed', error));
+  }
+
+  onModuleDestroy() {
+    if (this.cleanupTimer) clearInterval(this.cleanupTimer);
+  }
+
+  async getStorageQuota(actor: RequestActor, organizationId: string) {
+    this.ensureOrganizationAccess(actor, organizationId);
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { storageLimitBytes: true },
+    });
+    if (!organization) throw new NotFoundException('Organization not found');
+    return storageQuotaResponse(
+      organization.storageLimitBytes,
+      await getStorageTotals(this.prisma, organizationId),
+    );
+  }
 
   async createUrlAsset(actor: RequestActor, organizationId: string, dto: CreateUrlAssetDto) {
     this.ensureOrganizationAccess(actor, organizationId);
@@ -95,36 +136,50 @@ export class AssetsService {
     const defaultDurationSeconds =
       dto.durationSeconds ?? resolved.defaultDurationSeconds;
 
-    const asset = await this.prisma.asset.create({
-      data: {
-        organizationId,
-        folderId,
-        name: dto.filename,
-        type: resolved.assetType,
-        status: AssetStatus.UPLOADING,
-        mimeType: resolved.mimeType,
-        fileSize: dto.fileSize,
-        s3Key: '', // placeholder, set after key is built
-        defaultDurationSeconds,
-        documentFormat: resolved.documentFormat,
-        uploadedById: actor.userId,
-      },
+    const updatedAsset = await this.prisma.$transaction(async tx => {
+      await lockOrganization(tx, organizationId);
+      const organization = await tx.organization.findUnique({
+        where: { id: organizationId }, select: { storageLimitBytes: true },
+      });
+      if (!organization) throw new NotFoundException('Organization not found');
+      const totals = await getStorageTotals(tx, organizationId);
+      if (organization.storageLimitBytes !== null &&
+          totals.usedBytes + totals.reservedBytes + BigInt(dto.fileSize) > organization.storageLimitBytes) {
+        throw new ConflictException('Storage limit reached. Delete media or contact Orion to raise your limit.');
+      }
+      const asset = await tx.asset.create({
+        data: {
+          organizationId, folderId, name: dto.filename,
+          type: resolved.assetType, status: AssetStatus.UPLOADING,
+          mimeType: resolved.mimeType, fileSize: dto.fileSize,
+          defaultDurationSeconds, documentFormat: resolved.documentFormat,
+          uploadedById: actor.userId,
+        },
+      });
+      const assetKey = this.s3.buildAssetKey(organizationId, asset.id, dto.filename);
+      return tx.asset.update({
+        where: { id: asset.id },
+        data: { s3Key: this.s3.stageAssetUploads ? `asset-uploads/${assetKey}` : assetKey },
+      });
     });
 
-    const s3Key = this.s3.buildAssetKey(organizationId, asset.id, dto.filename);
-
-    const updatedAsset = await this.prisma.asset.update({
-      where: { id: asset.id },
-      data: { s3Key },
-    });
-
-    const uploadUrl = this.s3.useLocalStorage
-      ? this.s3.buildLocalUploadUrl(organizationId, asset.id)
-      : await this.s3.generateUploadUrl(s3Key, resolved.mimeType);
+    const local = this.s3.useLocalStorage;
+    const createOnly = !local && !this.publishedAssetKey(updatedAsset.s3Key!);
+    let uploadUrl: string;
+    try {
+      uploadUrl = local
+        ? this.s3.buildLocalUploadUrl(organizationId, updatedAsset.id)
+        : await this.s3.generateUploadUrl(updatedAsset.s3Key!, resolved.mimeType, UPLOAD_URL_TTL_SECONDS, createOnly);
+    } catch (error) {
+      await this.failUpload(organizationId, updatedAsset.id);
+      throw error;
+    }
 
     return {
       asset: await this.enrichAssetResponse(updatedAsset),
       uploadUrl,
+      uploadMode: local ? 'local' : 's3',
+      uploadHeaders: createOnly ? { 'If-None-Match': '*' } : {},
     };
   }
 
@@ -135,28 +190,35 @@ export class AssetsService {
     data: Buffer,
   ) {
     this.ensureOrganizationAccess(actor, organizationId);
+    this.assertCanEdit(actor);
+    if (!this.s3.useLocalStorage) throw new BadRequestException('Direct API upload is disabled');
 
-    const asset = await this.prisma.asset.findFirst({
-      where: { id: assetId, organizationId },
-    });
-
-    if (!asset) {
-      throw new NotFoundException('Asset not found');
+    if (data.length < 1 || data.length > MAX_ASSET_BYTES) {
+      throw new BadRequestException('File size must be between 1 byte and 500 MB');
     }
+    await this.prisma.$transaction(async tx => {
+      await lockOrganization(tx, organizationId);
+      const asset = await tx.asset.findFirst({ where: { id: assetId, organizationId } });
+      if (!asset) throw new NotFoundException('Asset not found');
+      if (asset.status !== AssetStatus.UPLOADING || !asset.s3Key || asset.createdAt < activeUploadCutoff()) {
+        throw new BadRequestException('Asset is not awaiting upload');
+      }
+      try {
+        await this.s3.saveLocalFile(asset.s3Key, data, true);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new ConflictException('File has already been uploaded');
+        }
+        throw error;
+      }
+    }, { timeout: 30_000 });
+    return { success: true };
+  }
 
-    if (asset.type === AssetType.URL) {
-      throw new BadRequestException('URL assets cannot be uploaded as files');
-    }
-
-    if (!asset.s3Key) {
-      throw new BadRequestException('Asset is missing storage key');
-    }
-
-    if (asset.status !== AssetStatus.UPLOADING) {
-      throw new BadRequestException('Asset is not awaiting upload');
-    }
-
-    await this.s3.saveLocalFile(asset.s3Key, data);
+  async abortUpload(actor: RequestActor, organizationId: string, assetId: string) {
+    this.ensureOrganizationAccess(actor, organizationId);
+    this.assertCanEdit(actor);
+    await this.failUpload(organizationId, assetId);
     return { success: true };
   }
 
@@ -180,32 +242,70 @@ export class AssetsService {
       throw new BadRequestException('Asset is missing storage key');
     }
 
-    if (asset.status === AssetStatus.READY) {
-      return this.enrichAssetResponse(asset);
-    }
+    if (asset.status === AssetStatus.READY) return this.enrichAssetResponse(asset);
+    if (asset.status !== AssetStatus.UPLOADING) throw new BadRequestException('Upload is no longer active');
 
-    // Verify the file actually exists in S3
-    const head = await this.s3.headObject(asset.s3Key);
-    if (!head) {
-      await this.prisma.asset.update({
-        where: { id: assetId },
-        data: { status: AssetStatus.ERROR },
+    const uploadKey = asset.s3Key;
+    const publishedKey = this.publishedAssetKey(uploadKey);
+    const uploaded = await this.s3.headObject(uploadKey);
+    const result = await this.prisma.$transaction(async tx => {
+      await lockOrganization(tx, organizationId);
+      const current = await tx.asset.findFirst({ where: { id: assetId, organizationId } });
+      if (!current) throw new NotFoundException('Asset not found');
+      if (current.status === AssetStatus.READY) return { accepted: true as const, asset: current, alreadyConfirmed: true };
+      if (current.status !== AssetStatus.UPLOADING) throw new BadRequestException('Upload is no longer active');
+
+      const now = new Date();
+      const expired = current.createdAt < activeUploadCutoff(now);
+      const organization = await tx.organization.findUnique({
+        where: { id: organizationId }, select: { storageLimitBytes: true },
       });
-      throw new BadRequestException('File not found in storage. Upload may have failed.');
+      if (!organization) throw new NotFoundException('Organization not found');
+      const totals = await getStorageTotals(tx, organizationId, now);
+      const otherReserved = totals.reservedBytes - (expired ? 0n : BigInt(current.fileSize));
+      const checkSize = (head: typeof uploaded) => {
+        if (expired) return 'Upload has expired';
+        if (!head) return 'File not found in storage. Upload may have failed.';
+        if (head.contentLength < 1 || head.contentLength > MAX_ASSET_BYTES) return 'Invalid uploaded file size';
+        if (organization.storageLimitBytes !== null &&
+            totals.usedBytes + otherReserved + BigInt(head.contentLength) > organization.storageLimitBytes) {
+          return 'Storage limit reached. Delete media or contact Orion to raise your limit.';
+        }
+        return null;
+      };
+      let head = uploaded;
+      let reason = checkSize(head);
+      if (!reason && publishedKey) {
+        // Only the API can write the final key. Check the copy, since the staged file may have changed.
+        await this.s3.copyObject(uploadKey, publishedKey);
+        head = await this.s3.headObject(publishedKey);
+        reason = checkSize(head);
+      }
+      if (reason || !head) {
+        await tx.asset.update({ where: { id: assetId }, data: { status: AssetStatus.ERROR } });
+        return { accepted: false as const, reason: reason ?? 'Invalid uploaded file' };
+      }
+
+      const key = publishedKey ?? uploadKey;
+      if (publishedKey) await this.scheduleObjectCleanup(uploadKey, current.createdAt, tx);
+      const updated = await tx.asset.update({
+        where: { id: assetId },
+        data: {
+          status: AssetStatus.READY, fileSize: head.contentLength, s3Key: key,
+          contentHash: head.etag ?? null,
+          contentVersion: { increment: 1 },
+          thumbnailS3Key: current.type === AssetType.IMAGE ? key : current.thumbnailS3Key,
+        },
+      });
+      return { accepted: true as const, asset: updated, alreadyConfirmed: false };
+    }, { timeout: 30_000 });
+    if (!result.accepted) {
+      await this.deleteFailedObject(uploadKey, asset.createdAt);
+      throw new ConflictException(result.reason);
     }
-
-    const thumbnailS3Key = asset.type === AssetType.IMAGE ? asset.s3Key : asset.thumbnailS3Key;
-
-    const updatedAsset = await this.prisma.asset.update({
-      where: { id: assetId },
-      data: {
-        status: AssetStatus.READY,
-        fileSize: head.contentLength || asset.fileSize,
-        contentHash: head.etag ?? null,
-        contentVersion: { increment: 1 },
-        thumbnailS3Key,
-      },
-    });
+    const updatedAsset = result.asset;
+    if (result.alreadyConfirmed) return this.enrichAssetResponse(updatedAsset);
+    if (publishedKey) await this.deleteUploadedObject(uploadKey);
 
     await this.playlistSync.bumpPlaylistsForAsset(assetId);
     await this.playlistSync.bumpLayoutsForAsset(assetId);
@@ -328,16 +428,20 @@ export class AssetsService {
       this.prisma.layoutZone.findMany({ where: { assetId }, select: { layoutId: true } }),
     ]);
 
-    // Delete from S3 first
-    if (asset.s3Key) {
-      try {
-        await this.s3.deleteObject(asset.s3Key);
-      } catch {
-        // Log but don't block DB delete — orphaned S3 objects can be cleaned up later
+    await this.prisma.$transaction(async tx => {
+      await lockOrganization(tx, organizationId);
+      const current = await tx.asset.findUnique({ where: { id: assetId } });
+      if (!current) throw new NotFoundException('Asset not found');
+      if (current.status !== AssetStatus.READY) {
+        throw new BadRequestException('Only confirmed assets can be deleted. Cancel pending uploads instead.');
       }
-    }
-
-    await this.prisma.asset.delete({ where: { id: assetId } });
+      // Keep the row and its quota usage if the object cannot be removed.
+      if (current.s3Key) {
+        await this.scheduleObjectCleanup(current.s3Key, current.createdAt, tx);
+        await this.s3.deleteObject(current.s3Key);
+      }
+      await tx.asset.delete({ where: { id: assetId } });
+    }, { timeout: 30_000 });
 
     for (const playlistId of new Set(playlistLinks.map((link) => link.playlistId))) {
       await this.playlistSync.bumpPlaylist(playlistId, 'asset-deleted');
@@ -687,6 +791,102 @@ export class AssetsService {
     if (asset.type === AssetType.URL) return null;
     if (asset.status !== AssetStatus.READY || !asset.s3Key) return null;
     return this.s3.generateDownloadUrl(asset.s3Key);
+  }
+
+  private async failUpload(organizationId: string, assetId: string) {
+    const asset = await this.prisma.$transaction(async tx => {
+      await lockOrganization(tx, organizationId);
+      const current = await tx.asset.findFirst({ where: { id: assetId, organizationId } });
+      if (!current) throw new NotFoundException('Asset not found');
+      if (current.status === AssetStatus.READY) throw new BadRequestException('Confirmed asset cannot be aborted');
+      if (current.status === AssetStatus.UPLOADING) {
+        await tx.asset.update({ where: { id: assetId }, data: { status: AssetStatus.ERROR } });
+      }
+      return current;
+    });
+    if (asset.s3Key) await this.deleteFailedObject(asset.s3Key, asset.createdAt);
+  }
+
+  private publishedAssetKey(key: string): string | null {
+    const prefix = 'asset-uploads/';
+    return key.startsWith(prefix) ? key.slice(prefix.length) : null;
+  }
+
+  private async scheduleObjectCleanup(key: string, uploadCreatedAt: Date, db: Prisma.TransactionClient = this.prisma) {
+    if (this.s3.useLocalStorage) return;
+    const deleteAfter = new Date(uploadCreatedAt.getTime() + UPLOAD_RESERVATION_MAX_AGE_MS);
+    if (deleteAfter <= new Date()) return;
+    await db.assetStorageCleanup.upsert({
+      where: { key }, create: { key, deleteAfter }, update: { deleteAfter },
+    });
+  }
+
+  private async deleteFailedObject(key: string, uploadCreatedAt: Date) {
+    try {
+      await this.scheduleObjectCleanup(key, uploadCreatedAt);
+      await this.s3.deleteObject(key);
+      const publishedKey = this.publishedAssetKey(key);
+      if (publishedKey) await this.s3.deleteObject(publishedKey);
+    } catch (error) {
+      // The ERROR asset or cleanup record retains the key for a later retry.
+      this.logger.error(`Failed to remove rejected upload ${key}`, error);
+    }
+  }
+
+  private async deleteUploadedObject(key: string) {
+    try {
+      await this.s3.deleteObject(key);
+    } catch (error) {
+      this.logger.error(`Failed to remove staged upload ${key}`, error);
+    }
+  }
+
+  private async cleanupExpiredUploads() {
+    const cutoff = activeUploadCutoff();
+    const expired = await this.prisma.asset.findMany({
+      where: {
+        s3Key: { not: null }, createdAt: { lt: cutoff },
+        status: { in: [AssetStatus.UPLOADING, AssetStatus.ERROR] },
+      },
+      take: 100,
+      orderBy: { createdAt: 'asc' },
+    });
+    for (const asset of expired) {
+      try {
+        const key = await this.prisma.$transaction(async tx => {
+          await lockOrganization(tx, asset.organizationId);
+          const current = await tx.asset.findUnique({ where: { id: asset.id } });
+          if (!current || current.status === AssetStatus.READY ||
+              current.createdAt >= cutoff || !current.s3Key) return null;
+          if (current.status === AssetStatus.UPLOADING) {
+            await tx.asset.update({ where: { id: asset.id }, data: { status: AssetStatus.ERROR } });
+          }
+          return current.s3Key;
+        });
+        if (!key) continue;
+        await this.s3.deleteObject(key);
+        const publishedKey = this.publishedAssetKey(key);
+        if (publishedKey) await this.s3.deleteObject(publishedKey);
+        await this.prisma.asset.updateMany({
+          where: { id: asset.id, status: AssetStatus.ERROR, s3Key: key }, data: { s3Key: null },
+        });
+      } catch (error) {
+        this.logger.error(`Failed to clean expired upload ${asset.id}`, error);
+      }
+    }
+
+    const cleanup = await this.prisma.assetStorageCleanup.findMany({
+      where: { deleteAfter: { lte: new Date() } }, take: 100,
+      orderBy: { deleteAfter: 'asc' },
+    });
+    for (const item of cleanup) {
+      try {
+        await this.s3.deleteObject(item.key);
+        await this.prisma.assetStorageCleanup.deleteMany({ where: { key: item.key } });
+      } catch (error) {
+        this.logger.error(`Failed to clean removed asset ${item.key}`, error);
+      }
+    }
   }
 
   private assertCanEdit(actor: RequestActor) {

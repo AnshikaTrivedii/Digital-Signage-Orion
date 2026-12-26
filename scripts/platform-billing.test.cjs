@@ -2,6 +2,9 @@
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHmac, randomUUID } = require("node:crypto");
+const { mkdtemp, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 require("reflect-metadata");
 const database = new URL(
   process.env.ORION_TEST_DATABASE_URL ||
@@ -30,7 +33,7 @@ const {
   corsOriginAllowed,
 } = require("../apps/api/dist/common/config/cors");
 const bcrypt = require("bcryptjs");
-let app, prisma, base, orgA, orgB, plan, manual, providerSub;
+let app, prisma, base, orgA, orgB, plan, manual, providerSub, uploadDir;
 const suffix = randomUUID().slice(0, 8);
 const password = "TestStaff!2026";
 const users = {},
@@ -116,6 +119,8 @@ async function webhook(eventRef, overrides = {}, signatureOverride) {
   return { status: response.status, body: await response.json() };
 }
 before(async () => {
+  uploadDir = await mkdtemp(join(tmpdir(), "orion-test-uploads-"));
+  process.env.ASSET_UPLOAD_DIR = uploadDir;
   app = await NestFactory.create(AppModule, { logger: false, rawBody: true });
   app.setGlobalPrefix("api");
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
@@ -187,8 +192,117 @@ before(async () => {
 after(async () => {
   if (app) await app.close();
   if (prisma) await prisma.$disconnect();
+  if (uploadDir) await rm(uploadDir, { recursive: true, force: true });
 });
 test("API authorization, tenant isolation, billing and webhook workflows", async (t) => {
+  await t.test("organization storage quota reserves space and checks stored file sizes", async () => {
+    const path = `/organizations/${orgA.id}/assets`;
+    const org = `/platform/organizations/${orgA.id}`;
+    const admin = tokens.PLATFORM_ADMIN;
+    const customer = legacy.CUSTOMER;
+    const setLimit = value => ok(org, "PATCH", admin, { storageLimitBytes: value });
+    const quota = () => ok(`${path}/quota`, "GET", customer);
+    const request = (bytes) => call(`${path}/upload-url`, "POST", customer, {
+      filename: "test.png", mimeType: "image/png", fileSize: bytes,
+    });
+    const put = async (id, bytes) => (await fetch(`${base}/api${path}/${id}/upload`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${customer}`, "Content-Type": "image/png" },
+      body: Buffer.alloc(bytes),
+    })).status;
+
+    assert.equal((await quota()).limitBytes, null);
+    assert.equal((await call(org, "PATCH", tokens.SALES, { storageLimitBytes: "10" })).status, 403);
+    assert.equal((await call(org, "PATCH", customer, { storageLimitBytes: "10" })).status, 403);
+    assert.equal((await call(`/organizations/${orgB.id}/assets/quota`, "GET", customer)).status, 403);
+    assert.equal((await setLimit("9007199254740993")).storageLimitBytes, "9007199254740993");
+    await setLimit("10");
+    try {
+      const submissions = await Promise.all([request(6), request(6)]);
+      assert.deepEqual(submissions.map(result => result.status).sort(), [201, 409]);
+      const id = submissions.find(result => result.status === 201).body.asset.id;
+      assert.deepEqual(await quota(), { limitBytes: "10", usedBytes: "0", reservedBytes: "6", remainingBytes: "4" });
+      assert.equal(await put(id, 6), 200);
+      await ok(`${path}/${id}/confirm`, "PATCH", customer);
+      assert.equal(await put(id, 8), 400);
+      assert.equal((await quota()).usedBytes, "6");
+      assert.equal((await ok(org, "GET", admin)).storageUsedBytes, "6");
+
+      const excess = (await request(4)).body.asset.id;
+      assert.equal(await put(excess, 5), 200);
+      assert.equal((await call(`${path}/${excess}/confirm`, "PATCH", customer)).status, 409);
+      const rejected = await prisma.asset.findUnique({ where: { id: excess } });
+      const { S3Service } = require("../apps/api/dist/s3/s3.service");
+      assert.equal(await app.get(S3Service).headObject(rejected.s3Key), null);
+      assert.equal((await quota()).reservedBytes, "0");
+
+      await setLimit("5");
+      assert.equal((await request(1)).status, 409);
+      const link = await ok(`${path}/url`, "POST", customer, { name: "Link", url: "https://example.com" });
+      await ok(`${path}/${id}`, "DELETE", customer);
+      assert.equal((await quota()).remainingBytes, "5");
+      const abandoned = (await request(5)).body.asset.id;
+      assert.equal(await put(abandoned, 5), 200);
+      const expired = await prisma.asset.update({ where: { id: abandoned }, data: { createdAt: new Date(0) } });
+      assert.equal((await quota()).remainingBytes, "5");
+      const { AssetsService } = require("../apps/api/dist/assets/assets.service");
+      await app.get(AssetsService).cleanupExpiredUploads();
+      assert.equal(await app.get(S3Service).headObject(expired.s3Key), null);
+      const canceled = (await request(5)).body.asset.id;
+      await ok(`${path}/${canceled}/upload`, "DELETE", customer);
+      assert.equal((await quota()).reservedBytes, "0");
+      await ok(`${path}/${link.id}`, "DELETE", customer);
+    } finally {
+      await setLimit(null);
+    }
+    assert.equal((await quota()).remainingBytes, null);
+  });
+  await t.test("an S3-compatible upload only publishes verified media bytes", async () => {
+    const S3rver = require("s3rver");
+    const { S3Service } = require("../apps/api/dist/s3/s3.service");
+    const { AssetsService } = require("../apps/api/dist/assets/assets.service");
+    const { AuditService } = require("../apps/api/dist/audit/audit.service");
+    const { PlaylistSyncService } = require("../apps/api/dist/sync/playlist-sync.service");
+    const server = new S3rver({
+      address: "127.0.0.1", port: 0, silent: true, directory: uploadDir,
+      configureBuckets: [{ name: "orion-quota-test" }],
+    });
+    const { port } = await server.run();
+    const env = {
+      S3_ENDPOINT: `http://127.0.0.1:${port}`,
+      S3_USE_LOCAL_STORAGE: "false",
+      S3_FORCE_PATH_STYLE: "true",
+      S3_ACCESS_KEY_ID: "S3RVER",
+      S3_SECRET_ACCESS_KEY: "S3RVER",
+      S3_BUCKET: "orion-quota-test",
+    };
+    const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    try {
+      const storage = new S3Service();
+      const assets = new AssetsService(prisma, storage, app.get(AuditService), app.get(PlaylistSyncService));
+      const actor = { userId: users.PLATFORM_ADMIN.id, email: users.PLATFORM_ADMIN.email, platformRole: "PLATFORM_ADMIN" };
+      await ok(`/platform/organizations/${orgB.id}`, "PATCH", tokens.PLATFORM_ADMIN, { storageLimitBytes: "5" });
+      const upload = await assets.requestUpload(actor, orgB.id, { filename: "media.png", mimeType: "image/png", fileSize: 5 });
+      const put = (size) => fetch(upload.uploadUrl, {
+        method: "PUT", headers: { "Content-Type": "image/png", ...upload.uploadHeaders }, body: Buffer.alloc(size),
+      });
+      assert.equal((await put(5)).status, 200);
+      const asset = await assets.confirmUpload(actor, orgB.id, upload.asset.id);
+      const stored = await prisma.asset.findUnique({ where: { id: asset.id } });
+      assert.equal(stored.fileSize, 5);
+      assert.equal((await put(8)).status, 200);
+      assert.equal((await storage.headObject(stored.s3Key)).contentLength, 5);
+      await assets.deleteAsset(actor, orgB.id, asset.id);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await server.close();
+      await ok(`/platform/organizations/${orgB.id}`, "PATCH", tokens.PLATFORM_ADMIN, { storageLimitBytes: null });
+    }
+  });
   await t.test(
     "staff login excludes customers and never grants a customer scope",
     async () => {
